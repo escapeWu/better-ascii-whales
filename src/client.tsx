@@ -10,6 +10,7 @@ import { createCanvasController, heroStyles } from './background.mjs'
 const en = {
   title: 'ASCII Whales', description: 'Let whales drift through the quiet, and thoughts rise to the surface.',
   enabled: 'Show ocean', enabledHint: 'Renders on the blank start screen only; stops drawing and releases canvas resources once you enter a session.',
+  interactive: 'Pointer & water physics', interactiveHint: 'Hover softly to draw curious whales, swipe fast to startle them, drag to stir Kelvin wakes, click water to drop ripple lures, or tap a whale to make it dive.',
   count: 'Whale count', speed: 'Swimming speed', bodySwing: 'Body swing amplitude', turnAgility: 'Turning agility', tailFrequency: 'Tail-beat frequency', size: 'Whale size', opacity: 'Opacity',
   species: 'Whale species', humpback: 'Humpback', orca: 'Orca',
   eyeColor: 'Eye background', primary: 'Follow main color', black: 'Black', white: 'White',
@@ -30,6 +31,7 @@ const en = {
 const zh: typeof en = {
   title: 'ASCII 鲸鱼', description: '让鲸群游过留白，让思绪慢慢浮出水面。',
   enabled: '显示海洋', enabledHint: '仅在空白首屏显示动画；进入对话会话后自动停止绘制并释放画布资源。',
+  interactive: '鼠标与水面物理互动', interactiveHint: '轻移吸引鲸鱼好奇绕游上浮，快速划过触发惊扰甩尾，拖拽划出 V 形水波，点水面投石涟漪，轻拍鲸背使其下潜。',
   count: '鲸鱼数量', speed: '游动速度', bodySwing: '身体摆动幅度', turnAgility: '转弯灵活度', tailFrequency: '摆尾频率', size: '鲸鱼大小', opacity: '透明度',
   species: '鲸鱼种类', humpback: '座头鲸', orca: '虎鲸',
   eyeColor: '眼睛底色', primary: '跟随主色', black: '黑色', white: '白色',
@@ -200,7 +202,7 @@ export function apply(ctx: Context) {
       <div className="w-text"><span>{label}</span>{desc && <p className="w-desc">{desc}</p>}</div>
       <div className="w-controls">{control}</div>
     </div>
-    const toggle = (key: 'enabled' | 'glass' | 'colorfulShimmer', desc?: string, disabled = false) =>
+    const toggle = (key: 'enabled' | 'interactive' | 'glass' | 'colorfulShimmer', desc?: string, disabled = false) =>
       row(t(key), <Switch label={t(key)} disabled={disabled} checked={value[key]} onChange={on => save({ ...value, [key]: on })}/>, desc)
     const choice = <K extends 'species' | 'glyphMode' | 'fontSource' | 'eyeColor'>(key: K, options: readonly (typeof defaults)[K][], label = key) =>
       row(t(label), <div role="group" aria-label={t(label)} className="w-controls">
@@ -218,6 +220,7 @@ export function apply(ctx: Context) {
       <div className="w-section">{t('sectionDisplay')}</div>
       <div className="w-card">
         {toggle('enabled', t('enabledHint'))}
+        {toggle('interactive', t('interactiveHint'), !value.enabled)}
         {glassGroup('glass')}
       </div>
 

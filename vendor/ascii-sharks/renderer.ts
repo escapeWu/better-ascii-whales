@@ -9,12 +9,15 @@
 import { cellSize } from "./cells";
 import { GlyphSheet } from "./glyph-sheet";
 import { clamp, hash3, smoothstep } from "./math";
+import { RippleField } from "./ripples";
 import { SHARK_NODES, type Shark, type SharkKind, type World } from "./world";
 
 import { humpback, orca, orcaPatch, orcaFlipper, humpbackFlipper, whaleFlukes, whaleSubsampleMayHit } from "./whales";
 
 const ALPHA_LEVELS = 6;
 const FISH_ALPHAS = [0.28, 0.42, 0.58, 0.74, 0.9];
+const RIPPLE_ALPHAS = [0.32, 0.52, 0.74, 0.92];
+const HANZI_RIPPLES = ["丶", "氵", "纹", "波", "涟", "漪"];
 
 // Dot colour classes: blue, green, red, pale; the last entry is the cyan wake.
 const DOT_RGB: [number, number, number][] = [
@@ -300,6 +303,17 @@ export class AsciiRenderer {
   private wakeCells: number[] = [];
   private wakeBuckets: number[][] = Array.from({ length: ALPHA_LEVELS }, () => []);
   private wakeStyles: string[] = [];
+  private ripples = new RippleField();
+  private rippleStamp = new Uint32Array(0);
+  private rippleFrame = 0;
+  private rippleStyles: string[] = [];
+  private rippleOverStyles: string[] = [];
+  private rippleWaterCell: number[] = [];
+  private rippleWaterChar: string[] = [];
+  private rippleWaterStyle: string[] = [];
+  private rippleOverCell: number[] = [];
+  private rippleOverChar: string[] = [];
+  private rippleOverStyle: string[] = [];
 
   private sharkFlag = new Uint8Array(0);
   private sharkShade = new Float32Array(0);
@@ -422,6 +436,10 @@ export class AsciiRenderer {
       const a = (DOT_BASE_ALPHA[WAKE] * (l + 1)) / ALPHA_LEVELS;
       this.wakeStyles.push(`rgba(${fish.join(',')},${a.toFixed(3)})`);
     }
+    const rippleRgb = this.rgb.map(c => Math.round(dark ? Math.min(255, c * 0.5 + 145) : c * 0.78));
+    this.rippleStyles = RIPPLE_ALPHAS.map(a => `rgba(${rippleRgb.join(',')},${a.toFixed(2)})`);
+    this.rippleOverStyles = RIPPLE_ALPHAS.map(a => `rgba(${rippleRgb.join(',')},${(a * 0.65).toFixed(2)})`);
+    if (wake <= 0) this.ripples.clear();
     this.paintBackground();
   }
 
@@ -467,6 +485,9 @@ export class AsciiRenderer {
     this.sharkCellCount = 0;
     this.sharkShadow = new Uint8Array(n);
     this.fishStamp = new Uint32Array(n);
+    this.rippleStamp = new Uint32Array(n);
+    this.rippleFrame = 0;
+    this.ripples.resize(width, height);
     this.rowMinC = new Int32Array(this.rows);
     this.rowMaxC = new Int32Array(this.rows);
 
@@ -512,6 +533,7 @@ export class AsciiRenderer {
     this.rasterizeSharks(world.sharks, t);
     if (this.wake > 0) {
       this.depositWake(world);
+      this.ripples.step(dt, 0.06);
     }
     this.diffuse(dt);
 
@@ -522,15 +544,24 @@ export class AsciiRenderer {
     }
 
     this.markFish(world);
+    if (this.wake > 0 && this.ripples.active) {
+      this.collectRipples();
+    } else {
+      this.rippleWaterCell.length = 0;
+      this.rippleOverCell.length = 0;
+    }
+
     if (this.useAtlas && this.sheet) {
       if (this.wake > 0 && this.wakeCells.length > 0) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         this.drawDots();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
       }
+      if (this.rippleWaterCell.length > 0) this.drawRipplesAtlas(this.rippleWaterCell, this.rippleWaterChar, this.rippleWaterStyle);
       if (this.hasHeat) this.drawHeatAtlas();
       this.drawFishAtlas();
       this.drawSharksAtlas(t);
+      if (this.rippleOverCell.length > 0) this.drawRipplesAtlas(this.rippleOverCell, this.rippleOverChar, this.rippleOverStyle);
     } else {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       if (this.wake > 0 && this.wakeCells.length > 0) this.drawDots();
@@ -539,9 +570,11 @@ export class AsciiRenderer {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
+      if (this.rippleWaterCell.length > 0) this.drawRipples(this.rippleWaterCell, this.rippleWaterChar, this.rippleWaterStyle);
       if (this.hasHeat) this.drawHeat();
       this.drawFish();
       this.drawSharks(t);
+      if (this.rippleOverCell.length > 0) this.drawRipples(this.rippleOverCell, this.rippleOverChar, this.rippleOverStyle);
     }
   }
 
@@ -576,10 +609,22 @@ export class AsciiRenderer {
         if (this.wake > 0) {
           this.stamp(this.energy, e.x, e.y, 3, 0.9);
           this.hasEnergy = true;
+          this.ripples.impulse(e.x, e.y, 30, 0.85);
         }
       } else if (this.wake > 0) {
-        this.stamp(this.energy, e.x, e.y, 6, 1.4);
-        this.hasEnergy = true;
+        if (e.kind === "splash") {
+          this.stamp(this.energy, e.x, e.y, 6, 1.4);
+          this.hasEnergy = true;
+          this.ripples.impulse(e.x, e.y, e.radius ?? 42, e.strength ?? 1.35);
+        } else if (e.kind === "dive") {
+          this.stamp(this.energy, e.x, e.y, 4, 0.9);
+          this.hasEnergy = true;
+          this.ripples.impulse(e.x, e.y, e.radius ?? 34, e.strength ?? 0.95);
+        } else if (e.kind === "drag") {
+          this.ripples.stroke(e.x0 ?? e.x, e.y0 ?? e.y, e.x, e.y, e.radius ?? 26, e.strength ?? 0.65);
+        } else if (e.kind === "ripple") {
+          this.ripples.impulse(e.x, e.y, e.radius ?? 26, e.strength ?? 0.45);
+        }
       }
     }
     world.events.length = 0;
@@ -1132,6 +1177,14 @@ export class AsciiRenderer {
         glyph = glyphs.skin[clamp(Math.floor((1 - shade) * (glyphs.skin.length - .01)) + jitter, 0, glyphs.skin.length - 1)];
       }
       level *= dim;
+      if (this.wake > 0 && this.ripples.active && sharkDepth[i] < 0.92 && flag !== FLAG_WHITE && flag !== FLAG_EYE) {
+        const rx = (x * this.ripples.invCellPx) | 0;
+        const ry = (y * this.ripples.invCellPx) | 0;
+        if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
+          const wh = this.ripples.curr[ry * this.ripples.gw + rx];
+          if (wh > 0.035) level = Math.min(255, level + wh * (1.02 - sharkDepth[i]) * 56);
+        }
+      }
       if (this.sharkGlyph[i]) glyph = String.fromCharCode(this.sharkGlyph[i]);
       const bgFill = flag === FLAG_WHITE ? '#f5f5f0' : flag === FLAG_EYE && this.eyeColor ? this.eyeColor : this.bodyColor(level);
       if (bgFill !== lastFill) { ctx.fillStyle = bgFill; lastFill = bgFill; }
@@ -1205,6 +1258,16 @@ export class AsciiRenderer {
         glyph = glyphs.skin[clamp(Math.floor((1 - shade) * (glyphs.skin.length - .01)) + jitter, 0, glyphs.skin.length - 1)];
       }
       level *= dim;
+      if (this.wake > 0 && this.ripples.active && sharkDepth[i] < 0.92 && flag !== FLAG_WHITE && flag !== FLAG_EYE) {
+        const col = i % cols;
+        const row = (i / cols) | 0;
+        const rx = ((col * cw) * this.ripples.invCellPx) | 0;
+        const ry = ((row * ch) * this.ripples.invCellPx) | 0;
+        if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
+          const wh = this.ripples.curr[ry * this.ripples.gw + rx];
+          if (wh > 0.035) level = Math.min(255, level + wh * (1.02 - sharkDepth[i]) * 56);
+        }
+      }
       if (this.sharkGlyph[i]) glyph = String.fromCharCode(this.sharkGlyph[i]);
 
       let bgBucket: number;
@@ -1365,6 +1428,116 @@ export class AsciiRenderer {
         const row = (i / cols) | 0;
         ctx.fillRect(Math.round(col * cw + xOff), Math.round(row * ch + yOff), size, size);
       }
+    }
+  }
+
+  /** Choose a wavefront-aligned glyph (ASCII tangent strokes or Hanzi water glyphs). */
+  private pickRippleGlyph(amp: number, gx: number, gy: number) {
+    if (this.glyphMode === "hanzi") {
+      const idx = clamp(Math.floor((amp - 0.095) * 11), 0, HANZI_RIPPLES.length - 1);
+      return HANZI_RIPPLES[idx];
+    }
+    if (amp < 0.125) return "·";
+    const ax = gx < 0 ? -gx : gx;
+    const ay = gy < 0 ? -gy : gy;
+    if (ax + ay < 0.04) return amp > 0.34 ? "=" : "~";
+    if (ax > ay * 2.15) return amp > 0.24 ? "|" : ":";
+    if (ay > ax * 2.15) return amp > 0.34 ? "=" : amp > 0.20 ? "~" : "-";
+    // In screen coordinates (y downward), radial gradient has gx*gy > 0 on top-left/bottom-right arcs -> tangent '/'.
+    return gx * gy > 0 ? "/" : "\\";
+  }
+
+  /**
+   * Project sparse active physical wave cells onto display character cells
+   * without scanning the full screen. Splits open-water ripples from shallow
+   * crest overlays that glide over submerged whales.
+   */
+  private collectRipples() {
+    const {
+      ripples, cols, rows, cw, ch, sharkFlag, sharkDepth, fishStamp, frameId,
+      rippleStamp, rippleStyles, rippleOverStyles,
+      rippleWaterCell, rippleWaterChar, rippleWaterStyle,
+      rippleOverCell, rippleOverChar, rippleOverStyle,
+    } = this;
+    rippleWaterCell.length = 0;
+    rippleWaterChar.length = 0;
+    rippleWaterStyle.length = 0;
+    rippleOverCell.length = 0;
+    rippleOverChar.length = 0;
+    rippleOverStyle.length = 0;
+
+    const vCount = ripples.visibleCount;
+    if (vCount === 0) return;
+
+    const rFrame = ++this.rippleFrame;
+    const gw = ripples.gw;
+    const cellPx = ripples.cellPx;
+    const invCw = 1 / cw;
+    const invCh = 1 / ch;
+    const halfCw = cw * 0.5;
+    const halfCh = ch * 0.5;
+    const wakeScale = Math.min(2.2, Math.sqrt(this.wake));
+    const visible = ripples.visibleCells;
+
+    for (let k = 0; k < vCount; k++) {
+      const pi = visible[k];
+      const gx = pi % gw;
+      const gy = (pi / gw) | 0;
+      const c0 = Math.max(0, Math.floor((gx * cellPx) * invCw));
+      const c1 = Math.min(cols - 1, Math.floor(((gx + 1) * cellPx) * invCw));
+      const r0 = Math.max(0, Math.floor((gy * cellPx) * invCh));
+      const r1 = Math.min(rows - 1, Math.floor(((gy + 1) * cellPx) * invCh));
+      for (let r = r0; r <= r1; r++) {
+        const rowOff = r * cols;
+        const py = r * ch + halfCh;
+        for (let c = c0; c <= c1; c++) {
+          const i = rowOff + c;
+          if (rippleStamp[i] === rFrame) continue;
+          rippleStamp[i] = rFrame;
+          const h = ripples.sample(c * cw + halfCw, py);
+          const amp = (h < 0 ? -h : h) * wakeScale;
+          if (amp < 0.095) continue;
+          const level = clamp(Math.floor((amp - 0.095) * 9.5), 0, RIPPLE_ALPHAS.length - 1);
+          const chGlyph = this.pickRippleGlyph(amp, ripples.sGx, ripples.sGy);
+          const sf = sharkFlag[i];
+          if (sf === 0) {
+            if (fishStamp[i] === frameId) continue;
+            rippleWaterCell.push(i);
+            rippleWaterChar.push(chGlyph);
+            rippleWaterStyle.push(rippleStyles[level]);
+          } else if (sharkDepth[i] < 0.78 && h > 0.13 && amp > 0.16) {
+            rippleOverCell.push(i);
+            rippleOverChar.push(chGlyph);
+            rippleOverStyle.push(rippleOverStyles[level]);
+          }
+        }
+      }
+    }
+  }
+
+  private drawRipplesAtlas(cells: number[], chars: string[], styles: string[]) {
+    const { ctx, cols, cw, ch, dpr } = this;
+    const sheet = this.sheet!;
+    for (let k = 0; k < cells.length; k++) {
+      const i = cells[k];
+      sheet.draw(ctx, chars[k], styles[k], Math.round((i % cols) * cw * dpr), Math.round(((i / cols) | 0) * ch * dpr));
+    }
+  }
+
+  private drawRipples(cells: number[], chars: string[], styles: string[]) {
+    const { ctx, cols, cw, ch } = this;
+    const maxW = Math.max(1, cw - 1);
+    const halfCw = cw * 0.5;
+    const halfCh = ch * 0.5 + 1;
+    let lastFill = "";
+    for (let k = 0; k < cells.length; k++) {
+      const i = cells[k];
+      const style = styles[k];
+      if (style !== lastFill) {
+        ctx.fillStyle = style;
+        lastFill = style;
+      }
+      ctx.fillText(chars[k], (i % cols) * cw + halfCw, ((i / cols) | 0) * ch + halfCh, maxW);
     }
   }
 }

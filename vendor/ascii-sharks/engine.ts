@@ -25,13 +25,21 @@ export class OceanEngine {
   private dirty = true;
   private rect = { left: 0, top: 0, width: 0, height: 0 };
   private rectDirty = true;
+  private lastPtrX = 0;
+  private lastPtrY = 0;
+  private lastPtrTime = 0;
+  private hasPtrSample = false;
+  private lastSkimX = 0;
+  private lastSkimY = 0;
+  private hasSkimSample = false;
   private reducedMotion: MediaQueryList;
   private resizeObserver: ResizeObserver;
   private intersectionObserver: IntersectionObserver;
   private disposed = false;
 
-  constructor(private canvas: HTMLCanvasElement, sharks?: SharkSpec[], private speed = 1, dark = false, gridScale = 1, gridOpacity = .05, fishCount?: number, wake = 1, color = '#4d6bfe', glyphMode: 'ascii' | 'hanzi' | 'kanji' = 'ascii', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1) {
+  constructor(private canvas: HTMLCanvasElement, sharks?: SharkSpec[], private speed = 1, dark = false, gridScale = 1, gridOpacity = .05, fishCount?: number, wake = 1, color = '#4d6bfe', glyphMode: 'ascii' | 'hanzi' | 'kanji' = 'ascii', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1, interactive = true) {
     this.world = new World(sharks, fishCount);
+    this.world.interactive = interactive;
     this.renderer = glyphMode === 'kanji' ? new Painter(canvas, gridScale) : new AsciiRenderer(canvas, dark, gridScale, gridOpacity, wake, glyphMode);
     if (this.renderer instanceof AsciiRenderer) this.renderer.setTheme(dark, gridOpacity, wake, color, colorfulShimmer, eyeColor);
     else this.renderer.setTheme(dark, gridOpacity, wake, color, eyeColor);
@@ -52,6 +60,8 @@ export class OceanEngine {
     this.reducedMotion.addEventListener("change", this.onMotionPreference);
     window.addEventListener("pointermove", this.onPointerMove, { passive: true });
     window.addEventListener("pointerdown", this.onPointerDown, { passive: true });
+    window.addEventListener("pointerup", this.onPointerUp, { passive: true });
+    window.addEventListener("pointercancel", this.onPointerUp, { passive: true });
     document.documentElement.addEventListener("pointerleave", this.onPointerLeave);
     window.addEventListener("blur", this.onPointerLeave);
     document.addEventListener("visibilitychange", this.scheduleVisibility);
@@ -76,17 +86,25 @@ export class OceanEngine {
     this.reducedMotion.removeEventListener("change", this.onMotionPreference);
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerdown", this.onPointerDown);
+    window.removeEventListener("pointerup", this.onPointerUp);
+    window.removeEventListener("pointercancel", this.onPointerUp);
     document.documentElement.removeEventListener("pointerleave", this.onPointerLeave);
     window.removeEventListener("blur", this.onPointerLeave);
     document.removeEventListener("visibilitychange", this.scheduleVisibility);
     this.renderer.dispose();
   }
 
-  setAppearance(speed: number, dark: boolean, gridOpacity = .05, wake = 1, color = '#4d6bfe', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1) {
+  setAppearance(speed: number, dark: boolean, gridOpacity = .05, wake = 1, color = '#4d6bfe', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1, interactive = true) {
     this.speed = speed;
     this.renderer.bodySwing = bodySwing;
     this.world.turnAgility = turnAgility;
     this.world.tailFrequency = tailFrequency;
+    this.world.interactive = interactive;
+    if (!interactive) {
+      this.world.pointer.active = false;
+      this.world.pointer.down = false;
+      this.world.lures.length = 0;
+    }
     if (this.renderer instanceof AsciiRenderer) this.renderer.setTheme(dark, gridOpacity, wake, color, colorfulShimmer, eyeColor);
     else this.renderer.setTheme(dark, gridOpacity, wake, color, eyeColor);
     this.dirty = true;
@@ -183,24 +201,93 @@ export class OceanEngine {
     return { x, y, inside };
   }
 
+  private isInteractiveTarget(target: EventTarget | null) {
+    if (!target || typeof (target as Element).closest !== "function") return false;
+    return (target as Element).closest(
+      'input, textarea, select, button, a, label, [contenteditable="true"], [role="button"], [role="textbox"], [role="menu"], [role="dialog"], [data-composer-card]'
+    ) !== null;
+  }
+
   private onPointerMove = (e: PointerEvent) => {
     const { x, y, inside } = this.toLocal(e);
     const p = this.world.pointer;
+    const overUI = this.isInteractiveTarget(e.target);
     p.x = x;
     p.y = y;
-    p.active = inside && e.pointerType !== "touch";
+
+    if (!inside || overUI || e.pointerType === "touch") {
+      p.active = false;
+      this.hasPtrSample = false;
+      this.hasSkimSample = false;
+      return;
+    }
+
+    p.active = true;
+    const now = performance.now();
+    if (this.hasPtrSample) {
+      const dtSec = Math.max(0.004, Math.min(0.15, (now - this.lastPtrTime) / 1000));
+      const ivx = (x - this.lastPtrX) / dtSec;
+      const ivy = (y - this.lastPtrY) / dtSec;
+      const alpha = 0.45;
+      p.vx = (p.vx ?? 0) * (1 - alpha) + ivx * alpha;
+      p.vy = (p.vy ?? 0) * (1 - alpha) + ivy * alpha;
+      p.speed = Math.hypot(p.vx, p.vy);
+    }
+    this.lastPtrX = x;
+    this.lastPtrY = y;
+    this.lastPtrTime = now;
+    this.hasPtrSample = true;
+
+    if (!this.reducedMotion.matches && this.world.interactive) {
+      if (!this.hasSkimSample) {
+        this.lastSkimX = x;
+        this.lastSkimY = y;
+        this.hasSkimSample = true;
+      } else {
+        const moveDist = Math.hypot(x - this.lastSkimX, y - this.lastSkimY);
+        if (p.down && moveDist >= 8) {
+          this.world.drag(this.lastSkimX, this.lastSkimY, x, y, p.speed ?? 0);
+          this.lastSkimX = x;
+          this.lastSkimY = y;
+        } else if (!p.down && moveDist >= 18) {
+          this.world.skim(this.lastSkimX, this.lastSkimY, x, y, p.speed ?? 0);
+          this.lastSkimX = x;
+          this.lastSkimY = y;
+        }
+      }
+    }
   };
 
   private onPointerDown = (e: PointerEvent) => {
     this.rectDirty = true;
+    if (this.isInteractiveTarget(e.target)) return;
     const { x, y, inside } = this.toLocal(e);
     if (inside && !this.reducedMotion.matches) {
+      const p = this.world.pointer;
+      p.x = x;
+      p.y = y;
+      p.down = true;
+      this.lastSkimX = x;
+      this.lastSkimY = y;
+      this.hasSkimSample = true;
       this.world.splash(x, y);
       this.dirty = true;
     }
   };
 
+  private onPointerUp = () => {
+    this.world.pointer.down = false;
+    this.hasSkimSample = false;
+  };
+
   private onPointerLeave = () => {
-    this.world.pointer.active = false;
+    const p = this.world.pointer;
+    p.active = false;
+    p.down = false;
+    p.vx = 0;
+    p.vy = 0;
+    p.speed = 0;
+    this.hasPtrSample = false;
+    this.hasSkimSample = false;
   };
 }

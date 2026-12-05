@@ -69,14 +69,45 @@ export interface Shark {
   orbitRadius: number;
   target: Fish | null;
   retargetAt: number;
-  /** 0 far / dim → 1 near / bright. */
+  /** 0 far / dim → 1 near / bright (dynamically shifts when surfacing/diving). */
   depth: number;
+  /** Resting depth derived from initial size. */
+  baseDepth: number;
+  /** Remaining seconds of dive response after being tapped on the back. */
+  diveTimer: number;
+  /** 0 calm → 1 startled by fast swipe or tap; decays smoothly. */
+  startle: number;
+  /** 0 indifferent → 1 curious about a gently hovering pointer. */
+  curiosity: number;
+  /** Cooldown (s) between subtle tail-beat surface ripples. */
+  tailRippleCd: number;
+}
+
+export interface WaterLure {
+  x: number;
+  y: number;
+  ttl: number;
+  strength: number;
+}
+
+export interface PointerState {
+  x: number;
+  y: number;
+  active: boolean;
+  vx?: number;
+  vy?: number;
+  speed?: number;
+  down?: boolean;
 }
 
 export interface WorldEvent {
-  kind: "eat" | "splash";
+  kind: "eat" | "splash" | "ripple" | "drag" | "dive";
   x: number;
   y: number;
+  x0?: number;
+  y0?: number;
+  radius?: number;
+  strength?: number;
 }
 
 const FISH_SEPARATION_K = 420;
@@ -88,13 +119,15 @@ const BLIND_COS = -0.6; // ~127° either side of the heading is visible
 export class World {
   turnAgility = 1;
   tailFrequency = 1;
+  interactive = true;
   width = 0;
   height = 0;
   time = 0;
   fish: Fish[] = [];
   sharks: Shark[] = [];
   events: WorldEvent[] = [];
-  pointer = { x: 0, y: 0, active: false };
+  lures: WaterLure[] = [];
+  pointer: PointerState = { x: 0, y: 0, active: false, vx: 0, vy: 0, speed: 0, down: false };
 
   /** Fish neighbourhood radius; the spatial hash bucket size matches it. */
   private perception = 60;
@@ -174,6 +207,11 @@ export class World {
         target: null,
         retargetAt: 0,
         depth: size,
+        baseDepth: size,
+        diveTimer: 0,
+        startle: 0,
+        curiosity: 0,
+        tailRippleCd: rand(0.2, 0.9),
       });
     }
     // Smaller (farther) sharks draw first so the big one swims over them.
@@ -210,8 +248,73 @@ export class World {
     this.bucketNext = new Int32Array(this.fish.length);
   }
 
+  /** Return the shallowest whale whose body/flippers contain CSS point (x, y). */
+  hitTestShark(x: number, y: number): Shark | null {
+    let hit: Shark | null = null;
+    let bestDepth = -Infinity;
+    for (const sh of this.sharks) {
+      if (sh.depth < bestDepth) continue;
+      const nodes = sh.nodes;
+      const L = sh.length;
+      const bodyR = Math.max(24, L * 0.14);
+      const finR = Math.max(bodyR, L * 0.25);
+      let matched = false;
+      for (let k = 0; k < SHARK_NODES; k += 2) {
+        const dx = x - nodes[k * 2];
+        const dy = y - nodes[k * 2 + 1];
+        const r = k >= 4 && k <= 9 ? finR : bodyR;
+        if (dx * dx + dy * dy <= r * r) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        hit = sh;
+        bestDepth = sh.depth;
+      }
+    }
+    return hit;
+  }
+
+  /** Surface click: tap a whale's back to make it dive gently, or drop a stone/lure into open water. */
   splash(x: number, y: number) {
-    this.events.push({ kind: "splash", x, y });
+    const tapped = this.interactive ? this.hitTestShark(x, y) : null;
+    if (tapped) {
+      tapped.diveTimer = 3.2;
+      tapped.startle = Math.max(tapped.startle, 0.55);
+      tapped.curiosity = 0;
+      const nodes = tapped.nodes;
+      // Radiate ripples along the whale's silhouette as it slips deeper.
+      for (const k of [2, 8, 16]) {
+        this.events.push({
+          kind: "dive",
+          x: nodes[k * 2],
+          y: nodes[k * 2 + 1],
+          radius: 34,
+          strength: k === 8 ? 1.05 : 0.75,
+        });
+      }
+      // Subtle scatter for nearby fish.
+      const r = 170;
+      for (const f of this.fish) {
+        if (!f.alive) continue;
+        const dx = f.x - x;
+        const dy = f.y - y;
+        const d = Math.hypot(dx, dy);
+        if (d > r || d < 1e-3) continue;
+        const k = (1 - d / r) * 160;
+        f.vx += (dx / d) * k;
+        f.vy += (dy / d) * k;
+        f.alarm = Math.max(f.alarm, 0.75);
+      }
+      return;
+    }
+
+    this.events.push({ kind: "splash", x, y, radius: 44, strength: 1.55 });
+    if (this.interactive) {
+      this.lures.push({ x, y, ttl: 4.5, strength: 1 });
+      if (this.lures.length > 3) this.lures.shift();
+    }
     const r = 240;
     for (const f of this.fish) {
       if (!f.alive) continue;
@@ -227,8 +330,62 @@ export class World {
     }
   }
 
+  /** Gentle finger-skim ripple when moving cursor across open water. */
+  skim(x0: number, y0: number, x1: number, y1: number, speed: number) {
+    if (!this.interactive) return;
+    const strength = clamp(speed / 850, 0.22, 0.72);
+    this.events.push({ kind: "drag", x: x1, y: y1, x0, y0, radius: 24, strength });
+  }
+
+  /** Continuous water drag (Kelvin V-wake + mild flow entrainment) while pointer is held down. */
+  drag(x0: number, y0: number, x1: number, y1: number, speed: number) {
+    if (!this.interactive) return;
+    const strength = clamp(0.55 + speed / 600, 0.55, 1.25);
+    this.events.push({ kind: "drag", x: x1, y: y1, x0, y0, radius: 30, strength });
+    const dvx = x1 - x0;
+    const dvy = y1 - y0;
+    const r = 140;
+    const r2 = r * r;
+    for (const f of this.fish) {
+      if (!f.alive) continue;
+      const dx = f.x - x1;
+      const dy = f.y - y1;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > r2) continue;
+      const w = 1 - Math.sqrt(d2) / r;
+      f.vx += dvx * w * 2.4;
+      f.vy += dvy * w * 2.4;
+      f.alarm = Math.max(f.alarm, w * 0.6);
+    }
+  }
+
   step(dt: number, beatDt = dt) {
     this.time += dt;
+    // Decay transient pointer velocity when the mouse stops moving.
+    const p = this.pointer;
+    if (p.speed && p.speed > 0) {
+      const decay = Math.exp(-dt * 9);
+      p.vx = (p.vx ?? 0) * decay;
+      p.vy = (p.vy ?? 0) * decay;
+      p.speed *= decay;
+      if (p.speed < 2) {
+        p.vx = 0;
+        p.vy = 0;
+        p.speed = 0;
+      }
+    }
+    if (this.lures.length > 0) {
+      let live = 0;
+      for (let i = 0; i < this.lures.length; i++) {
+        const lure = this.lures[i];
+        lure.ttl -= dt;
+        if (lure.ttl > 0) {
+          lure.strength = clamp(lure.ttl / 4.5, 0, 1);
+          this.lures[live++] = lure;
+        }
+      }
+      this.lures.length = live;
+    }
     this.rebuildHash();
     this.stepFish(dt);
     this.stepSharks(dt, beatDt);
@@ -284,7 +441,7 @@ export class World {
     const blindCos2 = BLIND_COS * BLIND_COS;
     const pr = 130;
     const pr2 = pr * pr;
-    const pointerActive = pointer.active;
+    const pointerActive = this.interactive && pointer.active;
     const px = pointer.x;
     const py = pointer.y;
 
@@ -519,10 +676,17 @@ export class World {
   }
 
   private stepSharks(dt: number, beatDt: number) {
-    const { sharks, width: W, height: H, time } = this;
+    const { sharks, pointer, lures, width: W, height: H, time } = this;
     const minSide = Math.min(W, H);
     const cxW = W / 2;
     const cyW = H / 2;
+    const pointerActive = this.interactive && pointer.active;
+    const px = pointer.x;
+    const py = pointer.y;
+    const pvx = pointer.vx ?? 0;
+    const pvy = pointer.vy ?? 0;
+    const pSpeed = pointer.speed ?? 0;
+    const pDown = Boolean(pointer.down);
 
     for (const sh of sharks) {
       const L = sh.length;
@@ -531,6 +695,11 @@ export class World {
       const hy = nodes[1];
 
       sh.hunger = Math.min(1, sh.hunger + dt * 0.03);
+      if (sh.diveTimer > 0) sh.diveTimer = Math.max(0, sh.diveTimer - dt);
+      if (sh.startle > 0) {
+        sh.startle *= Math.exp(-dt * 1.45);
+        if (sh.startle < 0.01) sh.startle = 0;
+      }
 
       // Momentum.
       let dx = Math.cos(sh.heading);
@@ -549,7 +718,7 @@ export class World {
       const t = sh.target;
       let hunting = false;
       let closing = 0;
-      if (t && t.alive && sh.hunger > 0.3) {
+      if (t && t.alive && sh.hunger > 0.3 && sh.startle < 0.3) {
         // Pursuit: aim at where the fish is about to be.
         const tx = t.x + t.vx * 0.35 - hx;
         const ty = t.y + t.vy * 0.35 - hy;
@@ -569,6 +738,95 @@ export class World {
         dx += ((-ry / r) * sh.orbitDir + (rx / r) * radial * 0.9) * 0.55;
         dy += ((rx / r) * sh.orbitDir + (ry / r) * radial * 0.9) * 0.55;
       }
+
+      // Mouse-whale top-down physics interaction:
+      // - Fast swipe nearby -> startle + lateral dart + tail splash.
+      // - Gentle hover / drag -> curious tangential orbit + slight surfacing.
+      // - Open-water click lures -> calm approach and circle.
+      let curiousNow = false;
+      if (pointerActive) {
+        const toPx = px - hx;
+        const toPy = py - hy;
+        const distP = Math.hypot(toPx, toPy) || 1;
+        const startleR = L * 0.72 + 70;
+        const curiousR = L * 1.75 + 140;
+
+        if (pSpeed >= 480 && distP < startleR) {
+          // Fast swipe across the water surface startles the whale into a smooth lateral turn.
+          const intensity = clamp((1 - distP / startleR) * clamp(pSpeed / 950, 0.6, 1.25), 0, 1);
+          const prevStartle = sh.startle;
+          sh.startle = Math.max(sh.startle, intensity);
+          const awayX = -toPx / distP;
+          const awayY = -toPy / distP;
+          // Break sideways relative to pointer motion so the turn looks organic.
+          const ps = Math.hypot(pvx, pvy) || 1;
+          const side = (pvx * (-toPy) - pvy * (-toPx)) >= 0 ? 1 : -1;
+          const latX = (-pvy / ps) * side;
+          const latY = (pvx / ps) * side;
+          const w = 2.4 + 2.8 * intensity;
+          dx += (awayX * 0.75 + latX * 0.85) * w;
+          dy += (awayY * 0.75 + latY * 0.85) * w;
+          if (prevStartle < 0.35 && sh.startle >= 0.35 && sh.tailRippleCd <= 0) {
+            const tailIdx = (SHARK_NODES - 2) * 2;
+            this.events.push({ kind: "ripple", x: nodes[tailIdx], y: nodes[tailIdx + 1], radius: 36, strength: 1.05 });
+            sh.tailRippleCd = 0.45;
+          }
+        } else if (distP < curiousR && sh.diveTimer <= 0 && sh.startle < 0.35) {
+          // Gentle hover or drag: glide along a comfortable orbit around the cursor without colliding.
+          curiousNow = true;
+          const comfortR = L * (pDown ? 0.46 : 0.62) + 32;
+          const radial = clamp((distP - comfortR) / (comfortR * 0.9), -1.1, 1);
+          const ux = toPx / distP;
+          const uy = toPy / distP;
+          const tx = -uy * sh.orbitDir;
+          const ty = ux * sh.orbitDir;
+          const falloff = 1 - distP / curiousR;
+          const w = (pDown ? 2.4 : 1.55) * (0.35 + 0.65 * falloff);
+          dx += (ux * radial * 0.85 + tx * 0.8) * w;
+          dy += (uy * radial * 0.85 + ty * 0.8) * w;
+          if (pDown && pSpeed > 25 && pSpeed < 480) {
+            // Subtle entrainment along the dragged water current.
+            const ps = Math.hypot(pvx, pvy) || 1;
+            dx += (pvx / ps) * 0.7 * falloff;
+            dy += (pvy / ps) * 0.7 * falloff;
+          }
+        }
+      }
+
+      if (this.interactive && lures.length > 0 && sh.diveTimer <= 0 && sh.startle < 0.35) {
+        // Respond to the newest nearby water splash lure by curving in to investigate.
+        let bestLure: WaterLure | null = null;
+        let bestDist = L * 2.1 + 220;
+        for (let i = 0; i < lures.length; i++) {
+          const lure = lures[i];
+          const d = Math.hypot(lure.x - hx, lure.y - hy);
+          if (d < bestDist) {
+            bestDist = d;
+            bestLure = lure;
+          }
+        }
+        if (bestLure && bestDist > 1) {
+          curiousNow = true;
+          const comfortR = L * 0.48 + 24;
+          const radial = clamp((bestDist - comfortR) / (comfortR * 0.85), -1, 1);
+          const ux = (bestLure.x - hx) / bestDist;
+          const uy = (bestLure.y - hy) / bestDist;
+          const tx = -uy * sh.orbitDir;
+          const ty = ux * sh.orbitDir;
+          const w = 1.9 * bestLure.strength * clamp(1 - bestDist / (L * 2.2 + 240), 0.2, 1);
+          dx += (ux * radial * 0.9 + tx * 0.65) * w;
+          dy += (uy * radial * 0.9 + ty * 0.65) * w;
+        }
+      }
+
+      sh.curiosity += ((curiousNow ? 1 : 0) - sh.curiosity) * Math.min(1, dt * (curiousNow ? 2.2 : 1.4));
+
+      // Smooth vertical depth transition: dive deeper when tapped, surface slightly when curious.
+      const baseDepth = sh.baseDepth;
+      const targetDepth = sh.diveTimer > 0
+        ? Math.max(0.28, baseDepth - 0.36)
+        : clamp(baseDepth + sh.curiosity * 0.22, 0.3, Math.max(1, baseDepth));
+      sh.depth += (targetDepth - sh.depth) * Math.min(1, dt * (sh.diveTimer > 0 ? 3.2 : 1.6));
 
       // Give other sharks room.
       for (const other of sharks) {
@@ -611,16 +869,38 @@ export class World {
 
       const desired = Math.atan2(dy, dx);
       // Sharks can't pivot on the spot: the turning circle grows with speed.
-      const agility = Math.min(hunting ? 1.7 + closing : 0.8, sh.speed / (L * 0.22));
+      const agilityBase = hunting ? 1.7 + closing : 0.8 + sh.startle * 1.1 + sh.curiosity * 0.35;
+      const agility = Math.min(agilityBase, sh.speed / (L * 0.22));
       const maxTurn = agility * this.turnAgility * dt;
       const turned = clamp(angleDiff(sh.heading, desired), -maxTurn, maxTurn);
       sh.heading += turned;
       sh.turn += (turned / dt - sh.turn) * Math.min(1, dt * 3);
 
       const cruise = 30 + L * 0.04;
-      const targetSpeed = hunting ? cruise * (1.45 + closing * 1.5) : cruise;
-      sh.speed += (targetSpeed - sh.speed) * Math.min(1, dt * 1.1);
-      sh.phase += beatDt * this.tailFrequency * (2 + (30 + L * 0.04) / 24);
+      const startleBoost = 1 + sh.startle * 0.85;
+      const targetSpeed = (hunting ? cruise * (1.45 + closing * 1.5) : cruise * (1 + sh.curiosity * 0.2)) * startleBoost;
+      sh.speed += (targetSpeed - sh.speed) * Math.min(1, dt * (sh.startle > 0.2 ? 3.2 : 1.1));
+      sh.phase += beatDt * this.tailFrequency * (2 + (30 + L * 0.04) / 24) * (1 + sh.startle * 0.7);
+
+      // Periodic subtle surface ripples from shallow whales' tail flukes and hard turns.
+      sh.tailRippleCd -= dt;
+      if (sh.tailRippleCd <= 0) {
+        const nearSurface = clamp((sh.depth - 0.55) / 0.45, 0, 1);
+        const energy = nearSurface * (0.35 + clamp(Math.abs(sh.turn) * 0.65, 0, 0.7) + sh.startle * 0.85);
+        if (energy > 0.16) {
+          const tailIdx = (SHARK_NODES - 2) * 2;
+          this.events.push({
+            kind: "ripple",
+            x: nodes[tailIdx],
+            y: nodes[tailIdx + 1],
+            radius: 22 + 12 * nearSurface,
+            strength: clamp(0.18 + energy * 0.42, 0.18, 0.72),
+          });
+          sh.tailRippleCd = sh.startle > 0.25 ? 0.24 : 0.52;
+        } else {
+          sh.tailRippleCd = 0.4;
+        }
+      }
 
       nodes[0] += Math.cos(sh.heading) * sh.speed * dt;
       nodes[1] += Math.sin(sh.heading) * sh.speed * dt;

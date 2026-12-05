@@ -23,7 +23,7 @@ function createCanvasEnvironment(t) {
   win.HTMLCanvasElement.prototype.getContext = function () { return context }
   win.matchMedia = () => motion
   const listeners = []
-  for (const [target, types] of [[win, ['pointermove', 'pointerdown', 'blur']], [win.document, ['visibilitychange']], [win.document.documentElement, ['pointerleave']], [motion, ['change']]]) {
+  for (const [target, types] of [[win, ['pointermove', 'pointerdown', 'pointerup', 'pointercancel', 'blur']], [win.document, ['visibilitychange']], [win.document.documentElement, ['pointerleave']], [motion, ['change']]]) {
     const add = target.addEventListener.bind(target), remove = target.removeEventListener.bind(target)
     const tracked = new Map(types.map(type => [type, new Set()]))
     for (const [type, callbacks] of tracked) listeners.push({ type, callbacks })
@@ -95,6 +95,20 @@ test('engine paces renders to ~30fps, keeps simulation speed exact, caches point
   assert.equal(engine.world.pointer.active, true)
   assert.equal(engine.world.pointer.x, 59)
   assert.equal(engine.world.pointer.y, 59)
+
+  // Pointer events originating on interactive UI controls (composer/buttons) must not trigger splashes or attract whales.
+  const composer = win.document.createElement('div')
+  composer.setAttribute('data-composer-card', '')
+  const textarea = win.document.createElement('textarea')
+  composer.append(textarea)
+  win.document.body.append(composer)
+  engine.world.events.length = 0
+  textarea.dispatchEvent(new win.MouseEvent('pointerdown', { bubbles: true, clientX: 120, clientY: 120 }))
+  assert.equal(engine.world.events.length, 0, 'Clicking inside composer does not drop splash ripples')
+  textarea.dispatchEvent(new win.MouseEvent('pointermove', { bubbles: true, clientX: 140, clientY: 140 }))
+  assert.equal(engine.world.pointer.active, false, 'Hovering over composer pauses pointer attraction')
+  composer.remove()
+
   engine.destroy()
   assertEngineListeners(0)
   void getRectReads; void resetRectReads

@@ -8,10 +8,12 @@
  * cells become a single brush stroke following the outline (一 丨 ノ 丶).
  */
 import { cellSize } from "../ascii-sharks/cells.ts";
+import { RippleField } from "../ascii-sharks/ripples.ts";
 import { EAT, GlyphAtlas, InkRamp, PART, SFX, SPARK, STROKE, WAKE } from "./glyphs.js";
 import { SHARK_NODES as SPINE } from "../ascii-sharks/world.ts";
 import { humpback, orca, orcaPatch, orcaFlipper, humpbackFlipper, whaleFlukes, whaleSubsampleMayHit } from "../ascii-sharks/whales.ts";
 const FISH_GLYPHS = ["鰯", "鰊", "鯵", "鯖", "鰯"];
+const KANJI_RIPPLES = ["丶", "氵", "紋", "波", "漣", "漪"];
 import { clamp, hash } from "./util.js";
 
 function palette(from, to, steps) {
@@ -81,6 +83,10 @@ export class Painter {
     this.hasEnergy = false;
     this.wakeCells = [];
     this.wakeCacheFrame = -1;
+    this.ripples = new RippleField();
+    this.rippleStamp = new Uint32Array(0);
+    this.rippleFrame = 0;
+    this.rippleOverlay = [];
     this.spine = new Float32Array(SPINE * 2);
     this.arc = new Float32Array(SPINE);
     this.arcTotal = 1;
@@ -144,6 +150,7 @@ export class Painter {
       fish: palette(rgb.map(v => v * .6), rgb, 8),
       wake: palette(rgb.map(v => v * .6), rgb, 8),
     };
+    if (wake <= 0) this.ripples.clear();
     this.paintBackground();
   }
 
@@ -179,6 +186,10 @@ export class Painter {
     this.hasEnergy = false;
     this.wakeCells.length = 0;
     this.wakeCacheFrame = -1;
+    this.ripples.resize(width, height);
+    this.rippleStamp = new Uint32Array(n);
+    this.rippleFrame = 0;
+    this.rippleOverlay.length = 0;
     this.touched.length = 0;
     this.fx.length = 0;
     this.rowMinC = new Int32Array(this.rows);
@@ -235,11 +246,18 @@ export class Painter {
     if (!this.cols) return;
     this.frame++;
     this.touched.length = 0;
+    this.rippleOverlay.length = 0;
     this.consumeEvents(ocean);
-    if (this.wake > 0) this.depositWake(ocean, dt);
+    if (this.wake > 0) {
+      this.depositWake(ocean, dt);
+      this.ripples.step(dt, 0.06);
+    }
     for (const sh of ocean.sharks) this.rasterShark(sh, ocean.time);
     this.placeFish(ocean);
-    if (this.wake > 0) this.placeWake();
+    if (this.wake > 0) {
+      this.placeWake();
+      this.placeRipples();
+    }
     this.draw(ocean.time, dt);
   }
 
@@ -562,6 +580,14 @@ export class Painter {
           tone = 0.55;
         }
         color ??= at(theme.skin, tone * dim);
+        if (this.wake > 0 && this.ripples.active && sh.depth < 0.92 && part === BODY) {
+          const rx = (x * this.ripples.invCellPx) | 0;
+          const ry = (y * this.ripples.invCellPx) | 0;
+          if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
+            const wh = this.ripples.curr[ry * this.ripples.gw + rx];
+            if (wh > 0.04) color = at(theme.skin, (tone + wh * (1.02 - sh.depth) * 0.45) * dim);
+          }
+        }
         const patch = this.shape === orca && part === BODY && orcaPatch(s, d / (w || 1));
         this.put(i, LAYER_SHARK, sh.depth, glyph, patch ? '#181818' : color, patch ? '#f5f5f0' : at(theme.fill, tone * dim));
       }
@@ -694,6 +720,49 @@ export class Painter {
     }
   }
 
+  placeRipples() {
+    if (this.wake <= 0 || !this.ripples.active || this.ripples.visibleCount === 0) return;
+    const { ripples, cell, cols, rows, theme, rippleStamp, rippleOverlay } = this;
+    const rFrame = ++this.rippleFrame;
+    const gw = ripples.gw;
+    const cellPx = ripples.cellPx;
+    const invCell = 1 / cell;
+    const halfCell = cell * 0.5;
+    const wakeScale = Math.min(2.2, Math.sqrt(this.wake));
+    const visible = ripples.visibleCells;
+    const vCount = ripples.visibleCount;
+
+    for (let k = 0; k < vCount; k++) {
+      const pi = visible[k];
+      const gx = pi % gw;
+      const gy = (pi / gw) | 0;
+      const c0 = Math.max(0, Math.floor((gx * cellPx) * invCell));
+      const c1 = Math.min(cols - 1, Math.floor(((gx + 1) * cellPx) * invCell));
+      const r0 = Math.max(0, Math.floor((gy * cellPx) * invCell));
+      const r1 = Math.min(rows - 1, Math.floor(((gy + 1) * cellPx) * invCell));
+      for (let r = r0; r <= r1; r++) {
+        const rowOff = r * cols;
+        const py = r * cell + halfCell;
+        for (let c = c0; c <= c1; c++) {
+          const i = rowOff + c;
+          if (rippleStamp[i] === rFrame) continue;
+          rippleStamp[i] = rFrame;
+          const h = ripples.sample(c * cell + halfCell, py);
+          const amp = (h < 0 ? -h : h) * wakeScale;
+          if (amp < 0.095) continue;
+          const gIdx = clamp(Math.floor((amp - 0.095) * 11), 0, KANJI_RIPPLES.length - 1);
+          const glyph = KANJI_RIPPLES[gIdx];
+          const color = at(theme.wake, clamp((amp - 0.095) * 1.6, 0, 1));
+          if (this.stamp[i] !== this.frame) {
+            this.put(i, LAYER_WAKE, 0.5, glyph, color);
+          } else if (this.layer[i] === LAYER_SHARK && this.depth[i] < 0.78 && h > 0.13 && amp > 0.16) {
+            rippleOverlay.push(i, glyph, color);
+          }
+        }
+      }
+    }
+  }
+
   // ── effects ─────────────────────────────────────────────────────────
 
   consumeEvents(ocean) {
@@ -708,6 +777,7 @@ export class Painter {
         this.addFx(col, row, EAT, 0, 0.9);
         for (const [dc, dr] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) this.addFx(col + dc, row + dr, SPARK, 0.04, 0.45);
         this.splashEnergy(e.x, e.y, 2, 0.8);
+        if (this.wake > 0) this.ripples.impulse(e.x, e.y, 30, 0.85);
         const text = [...SFX.chomp];
         const start = clamp(col + 1, 0, cols - text.length);
         const r = clamp(row - 1, 0, rows - 1);
@@ -718,6 +788,16 @@ export class Painter {
         const r = clamp(row - 2, 0, rows - 1);
         text.forEach((ch, k) => this.addFx(start + k, r, ch, k * 0.06, 1));
         this.splashEnergy(e.x, e.y, 5, 1.4);
+        if (this.wake > 0) this.ripples.impulse(e.x, e.y, e.radius ?? 42, e.strength ?? 1.35);
+      } else if (this.wake > 0) {
+        if (e.kind === "dive") {
+          this.splashEnergy(e.x, e.y, 3, 0.9);
+          this.ripples.impulse(e.x, e.y, e.radius ?? 34, e.strength ?? 0.95);
+        } else if (e.kind === "drag") {
+          this.ripples.stroke(e.x0 ?? e.x, e.y0 ?? e.y, e.x, e.y, e.radius ?? 26, e.strength ?? 0.65);
+        } else if (e.kind === "ripple") {
+          this.ripples.impulse(e.x, e.y, e.radius ?? 26, e.strength ?? 0.45);
+        }
       }
     }
     ocean.events.length = 0;
@@ -751,6 +831,17 @@ export class Painter {
         ctx.fillRect(x + 1, y + 1, px - 1, px - 1);
       }
       atlas.draw(ctx, this.glyph[i], this.color[i], x, y);
+    }
+
+    if (this.rippleOverlay.length > 0) {
+      ctx.globalAlpha = 0.6;
+      for (let k = 0; k < this.rippleOverlay.length; k += 3) {
+        const i = this.rippleOverlay[k];
+        const x = Math.round((i % cols) * cell * dpr);
+        const y = Math.round(((i / cols) | 0) * cell * dpr);
+        atlas.draw(ctx, this.rippleOverlay[k + 1], this.rippleOverlay[k + 2], x, y);
+      }
+      ctx.globalAlpha = 1;
     }
 
     const red = this.theme.red;
