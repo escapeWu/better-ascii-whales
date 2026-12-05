@@ -87,6 +87,7 @@ npm run check
 
 ## 致谢与许可
 
+- Thanks for [LINUX DO](https://linux.do/)
 - 本项目 fork 自 **[Chael-Chael/dsh-ascii-whales](https://github.com/Chael-Chael/dsh-ascii-whales)**（MIT License，Copyright © 2026 Chael-Chael），完整保留上游提交历史与 [LICENSE](LICENSE)。
 - 底层鱼群模拟与字符渲染源自 **[stackedlol/ascii-sharks](https://github.com/stackedlol/ascii-sharks)**；**Kanji** 样式改编自 **[michikusa404/ascii-kanji-sharks](https://github.com/michikusa404/ascii-kanji-sharks)**（MIT License，详见 [vendor/ascii-kanji-sharks/LICENSE](vendor/ascii-kanji-sharks/LICENSE)）。
 - 第三方归属与内置字体许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [assets/fonts/README.md](assets/fonts/README.md)。

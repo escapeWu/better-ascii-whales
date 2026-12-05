@@ -72,6 +72,7 @@ Runs `tsc --noEmit`, the full `node:test` suite (`tests/*.test.mjs`), and the `e
 
 ## Attribution & License
 
+- Thanks for [LINUX DO](https://linux.do/)
 - Forked from **[Chael-Chael/dsh-ascii-whales](https://github.com/Chael-Chael/dsh-ascii-whales)** (MIT License, Copyright © 2026 Chael-Chael). Full upstream commit history and [LICENSE](LICENSE) are preserved.
 - Core boids/spine simulation adapts **[stackedlol/ascii-sharks](https://github.com/stackedlol/ascii-sharks)**; **Kanji** mode adapts **[michikusa404/ascii-kanji-sharks](https://github.com/michikusa404/ascii-kanji-sharks)** (MIT License, [vendor/ascii-kanji-sharks/LICENSE](vendor/ascii-kanji-sharks/LICENSE)).
 - See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [assets/fonts/README.md](assets/fonts/README.md) for bundled font and third-party notices.
