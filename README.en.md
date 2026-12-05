@@ -6,6 +6,12 @@ Let whales drift through the quiet, and thoughts rise to the surface — lighter
 
 [中文](README.md) · [Fork Notes](FORK.md) · [Upstream](https://github.com/Chael-Chael/dsh-ascii-whales)
 
+## Demo
+
+![Better ASCII Whales Demo](docs/media/demo.webp)
+
+> Full HD recording (1440×902 · 30 FPS): [Watch / Download demo.mp4](docs/media/demo.mp4)
+
 ## What's Better vs. Upstream
 
 ### 1. Hero-Only Rendering & Zero-Cost Session Teardown

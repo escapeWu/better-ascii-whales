@@ -6,6 +6,12 @@
 
 [English](README.en.md) · [Fork 详细说明](FORK.md) · [上游仓库](https://github.com/Chael-Chael/dsh-ascii-whales)
 
+## 效果演示
+
+![Better ASCII Whales 效果演示](docs/media/demo.webp)
+
+> 完整高清版（1440×902 · 30 FPS）：[观看 / 下载 demo.mp4](docs/media/demo.mp4)
+
 ## 相比上游的增强内容
 
 ### 1. 仅首屏渲染，进入对话自动零开销释放
