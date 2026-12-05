@@ -14,6 +14,7 @@
  * swimming in from the edges, which keeps the population steady.
  */
 import { angleDiff, clamp, current, rand, randInt, TAU } from "./math";
+import type { RenderMode } from "./poetic";
 import { pickSpecies, SPECIES } from "./species";
 
 export const SHARK_NODES = 20;
@@ -120,6 +121,7 @@ export class World {
   turnAgility = 1;
   tailFrequency = 1;
   interactive = true;
+  renderMode: RenderMode = "physics";
   width = 0;
   height = 0;
   time = 0;
@@ -311,11 +313,13 @@ export class World {
     }
 
     this.events.push({ kind: "splash", x, y, radius: 44, strength: 1.55 });
+    const poetic = this.renderMode === "poetic";
     if (this.interactive) {
-      this.lures.push({ x, y, ttl: 4.5, strength: 1 });
+      this.lures.push({ x, y, ttl: poetic ? 5.5 : 4.5, strength: 1 });
       if (this.lures.length > 3) this.lures.shift();
     }
-    const r = 240;
+    const r = poetic ? 210 : 240;
+    const impulseK = poetic ? 190 : 260;
     for (const f of this.fish) {
       if (!f.alive) continue;
       const dx = f.x - x;
@@ -323,10 +327,10 @@ export class World {
       const d = Math.hypot(dx, dy);
       if (d > r || d < 1e-3) continue;
       // Flash expansion: everybody nearby bolts straight out.
-      const k = (1 - d / r) * 260;
+      const k = (1 - d / r) * impulseK;
       f.vx += (dx / d) * k;
       f.vy += (dy / d) * k;
-      f.alarm = 1;
+      f.alarm = poetic ? Math.max(f.alarm, 0.78) : 1;
     }
   }
 
@@ -739,23 +743,25 @@ export class World {
         dy += ((rx / r) * sh.orbitDir + (ry / r) * radial * 0.9) * 0.55;
       }
 
-      // Mouse-whale top-down physics interaction:
+      // Mouse-whale top-down interaction:
       // - Fast swipe nearby -> startle + lateral dart + tail splash.
       // - Gentle hover / drag -> curious tangential orbit + slight surfacing.
       // - Open-water click lures -> calm approach and circle.
+      const poetic = this.renderMode === "poetic";
       let curiousNow = false;
       if (pointerActive) {
         const toPx = px - hx;
         const toPy = py - hy;
         const distP = Math.hypot(toPx, toPy) || 1;
         const startleR = L * 0.72 + 70;
-        const curiousR = L * 1.75 + 140;
+        const curiousR = L * (poetic ? 1.85 : 1.75) + 140;
+        const startleThreshold = poetic ? 560 : 480;
 
-        if (pSpeed >= 480 && distP < startleR) {
+        if (pSpeed >= startleThreshold && distP < startleR) {
           // Fast swipe across the water surface startles the whale into a smooth lateral turn.
           const intensity = clamp((1 - distP / startleR) * clamp(pSpeed / 950, 0.6, 1.25), 0, 1);
           const prevStartle = sh.startle;
-          sh.startle = Math.max(sh.startle, intensity);
+          sh.startle = Math.max(sh.startle, intensity * (poetic ? 0.82 : 1));
           const awayX = -toPx / distP;
           const awayY = -toPy / distP;
           // Break sideways relative to pointer motion so the turn looks organic.
@@ -763,32 +769,32 @@ export class World {
           const side = (pvx * (-toPy) - pvy * (-toPx)) >= 0 ? 1 : -1;
           const latX = (-pvy / ps) * side;
           const latY = (pvx / ps) * side;
-          const w = 2.4 + 2.8 * intensity;
+          const w = (poetic ? 1.85 : 2.4) + (poetic ? 2.0 : 2.8) * intensity;
           dx += (awayX * 0.75 + latX * 0.85) * w;
           dy += (awayY * 0.75 + latY * 0.85) * w;
           if (prevStartle < 0.35 && sh.startle >= 0.35 && sh.tailRippleCd <= 0) {
             const tailIdx = (SHARK_NODES - 2) * 2;
-            this.events.push({ kind: "ripple", x: nodes[tailIdx], y: nodes[tailIdx + 1], radius: 36, strength: 1.05 });
-            sh.tailRippleCd = 0.45;
+            this.events.push({ kind: "ripple", x: nodes[tailIdx], y: nodes[tailIdx + 1], radius: 36, strength: poetic ? 0.75 : 1.05 });
+            sh.tailRippleCd = poetic ? 0.85 : 0.45;
           }
         } else if (distP < curiousR && sh.diveTimer <= 0 && sh.startle < 0.35) {
           // Gentle hover or drag: glide along a comfortable orbit around the cursor without colliding.
           curiousNow = true;
-          const comfortR = L * (pDown ? 0.46 : 0.62) + 32;
+          const comfortR = L * (pDown ? (poetic ? 0.52 : 0.46) : (poetic ? 0.72 : 0.62)) + (poetic ? 36 : 32);
           const radial = clamp((distP - comfortR) / (comfortR * 0.9), -1.1, 1);
           const ux = toPx / distP;
           const uy = toPy / distP;
           const tx = -uy * sh.orbitDir;
           const ty = ux * sh.orbitDir;
           const falloff = 1 - distP / curiousR;
-          const w = (pDown ? 2.4 : 1.55) * (0.35 + 0.65 * falloff);
+          const w = (pDown ? (poetic ? 1.95 : 2.4) : (poetic ? 1.3 : 1.55)) * (0.35 + 0.65 * falloff);
           dx += (ux * radial * 0.85 + tx * 0.8) * w;
           dy += (uy * radial * 0.85 + ty * 0.8) * w;
-          if (pDown && pSpeed > 25 && pSpeed < 480) {
+          if (pDown && pSpeed > 25 && pSpeed < startleThreshold) {
             // Subtle entrainment along the dragged water current.
             const ps = Math.hypot(pvx, pvy) || 1;
-            dx += (pvx / ps) * 0.7 * falloff;
-            dy += (pvy / ps) * 0.7 * falloff;
+            dx += (pvx / ps) * (poetic ? 0.5 : 0.7) * falloff;
+            dy += (pvy / ps) * (poetic ? 0.5 : 0.7) * falloff;
           }
         }
       }
@@ -877,28 +883,28 @@ export class World {
       sh.turn += (turned / dt - sh.turn) * Math.min(1, dt * 3);
 
       const cruise = 30 + L * 0.04;
-      const startleBoost = 1 + sh.startle * 0.85;
+      const startleBoost = 1 + sh.startle * (poetic ? 0.55 : 0.85);
       const targetSpeed = (hunting ? cruise * (1.45 + closing * 1.5) : cruise * (1 + sh.curiosity * 0.2)) * startleBoost;
-      sh.speed += (targetSpeed - sh.speed) * Math.min(1, dt * (sh.startle > 0.2 ? 3.2 : 1.1));
-      sh.phase += beatDt * this.tailFrequency * (2 + (30 + L * 0.04) / 24) * (1 + sh.startle * 0.7);
+      sh.speed += (targetSpeed - sh.speed) * Math.min(1, dt * (sh.startle > 0.2 ? (poetic ? 2.3 : 3.2) : 1.1));
+      sh.phase += beatDt * this.tailFrequency * (2 + (30 + L * 0.04) / 24) * (1 + sh.startle * (poetic ? 0.45 : 0.7));
 
       // Periodic subtle surface ripples from shallow whales' tail flukes and hard turns.
       sh.tailRippleCd -= dt;
       if (sh.tailRippleCd <= 0) {
         const nearSurface = clamp((sh.depth - 0.55) / 0.45, 0, 1);
         const energy = nearSurface * (0.35 + clamp(Math.abs(sh.turn) * 0.65, 0, 0.7) + sh.startle * 0.85);
-        if (energy > 0.16) {
+        if (energy > (poetic ? 0.22 : 0.16)) {
           const tailIdx = (SHARK_NODES - 2) * 2;
           this.events.push({
             kind: "ripple",
             x: nodes[tailIdx],
             y: nodes[tailIdx + 1],
             radius: 22 + 12 * nearSurface,
-            strength: clamp(0.18 + energy * 0.42, 0.18, 0.72),
+            strength: clamp(0.18 + energy * 0.42, 0.18, poetic ? 0.56 : 0.72),
           });
-          sh.tailRippleCd = sh.startle > 0.25 ? 0.24 : 0.52;
+          sh.tailRippleCd = poetic ? (sh.startle > 0.25 ? 0.55 : 1.15) : (sh.startle > 0.25 ? 0.24 : 0.52);
         } else {
-          sh.tailRippleCd = 0.4;
+          sh.tailRippleCd = poetic ? 0.7 : 0.4;
         }
       }
 

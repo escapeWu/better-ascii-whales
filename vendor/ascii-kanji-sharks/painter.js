@@ -8,12 +8,15 @@
  * cells become a single brush stroke following the outline (一 丨 ノ 丶).
  */
 import { cellSize } from "../ascii-sharks/cells.ts";
+import { PoeticField } from "../ascii-sharks/poetic.ts";
 import { RippleField } from "../ascii-sharks/ripples.ts";
 import { EAT, GlyphAtlas, InkRamp, PART, SFX, SPARK, STROKE, WAKE } from "./glyphs.js";
 import { SHARK_NODES as SPINE } from "../ascii-sharks/world.ts";
 import { humpback, orca, orcaPatch, orcaFlipper, humpbackFlipper, whaleFlukes, whaleSubsampleMayHit } from "../ascii-sharks/whales.ts";
 const FISH_GLYPHS = ["鰯", "鰊", "鯵", "鯖", "鰯"];
 const KANJI_RIPPLES = ["丶", "氵", "紋", "波", "漣", "漪"];
+const POETIC_KANJI_ACCENTS = ["汐", "氵", "氷", "永", "浪", "潮"];
+const TAU = Math.PI * 2;
 import { clamp, hash } from "./util.js";
 
 function palette(from, to, steps) {
@@ -84,6 +87,8 @@ export class Painter {
     this.wakeCells = [];
     this.wakeCacheFrame = -1;
     this.ripples = new RippleField();
+    this.poetic = new PoeticField();
+    this.renderMode = "physics";
     this.rippleStamp = new Uint32Array(0);
     this.rippleFrame = 0;
     this.rippleOverlay = [];
@@ -137,9 +142,19 @@ export class Painter {
   get cellWidth() { return this.cell; }
   get cellHeight() { return this.cell; }
 
-  setTheme(dark, gridOpacity = .05, wake = 1, color = '#4d6bfe', eyeColor = 'primary') {
+  setTheme(dark, gridOpacity = .05, wake = 1, color = '#4d6bfe', eyeColor = 'primary', renderMode = this.renderMode) {
     this.wake = wake;
     this.gridOpacity = gridOpacity;
+    if (renderMode !== this.renderMode) {
+      this.renderMode = renderMode;
+      this.ripples.clear();
+      this.poetic.clear();
+      if (renderMode === "poetic" && this.energy) {
+        this.energy.fill(0);
+        this.hasEnergy = false;
+        this.wakeCells.length = 0;
+      }
+    }
     const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
     this.theme = { ...THEMES[dark ? 'night' : 'paper'],
       grid: `rgba(128,128,128,${gridOpacity})`,
@@ -150,7 +165,10 @@ export class Painter {
       fish: palette(rgb.map(v => v * .6), rgb, 8),
       wake: palette(rgb.map(v => v * .6), rgb, 8),
     };
-    if (wake <= 0) this.ripples.clear();
+    if (wake <= 0) {
+      this.ripples.clear();
+      this.poetic.clear();
+    }
     this.paintBackground();
   }
 
@@ -187,6 +205,7 @@ export class Painter {
     this.wakeCells.length = 0;
     this.wakeCacheFrame = -1;
     this.ripples.resize(width, height);
+    this.poetic.resize(width, height);
     this.rippleStamp = new Uint32Array(n);
     this.rippleFrame = 0;
     this.rippleOverlay.length = 0;
@@ -249,14 +268,22 @@ export class Painter {
     this.rippleOverlay.length = 0;
     this.consumeEvents(ocean);
     if (this.wake > 0) {
-      this.depositWake(ocean, dt);
-      this.ripples.step(dt, 0.06);
+      if (this.renderMode === "poetic") {
+        this.poetic.step(dt);
+      } else {
+        this.depositWake(ocean, dt);
+        this.ripples.step(dt, 0.06);
+      }
     }
     for (const sh of ocean.sharks) this.rasterShark(sh, ocean.time);
     this.placeFish(ocean);
     if (this.wake > 0) {
-      this.placeWake();
-      this.placeRipples();
+      if (this.renderMode === "poetic") {
+        this.placePoeticRipples();
+      } else {
+        this.placeWake();
+        this.placeRipples();
+      }
     }
     this.draw(ocean.time, dt);
   }
@@ -580,7 +607,7 @@ export class Painter {
           tone = 0.55;
         }
         color ??= at(theme.skin, tone * dim);
-        if (this.wake > 0 && this.ripples.active && sh.depth < 0.92 && part === BODY) {
+        if (this.renderMode === "physics" && this.wake > 0 && this.ripples.active && sh.depth < 0.92 && part === BODY) {
           const rx = (x * this.ripples.invCellPx) | 0;
           const ry = (y * this.ripples.invCellPx) | 0;
           if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
@@ -720,6 +747,83 @@ export class Painter {
     }
   }
 
+  pickPoeticKanjiGlyph(amp, cosA, sinA, seedIdx) {
+    if (amp < 0.17) return (seedIdx & 1) ? "丶" : "、";
+    if (amp > 0.44 && (seedIdx % 9) === 0) {
+      return POETIC_KANJI_ACCENTS[seedIdx % POETIC_KANJI_ACCENTS.length];
+    }
+    const ax = cosA < 0 ? -cosA : cosA;
+    const ay = sinA < 0 ? -sinA : sinA;
+    if (ay > ax * 2.05) return amp > 0.34 ? "〜" : "一";
+    if (ax > ay * 2.05) return "丨";
+    return cosA * sinA > 0 ? "ノ" : "丶";
+  }
+
+  placePoeticRipples() {
+    if (this.wake <= 0 || !this.poetic.active) return;
+    const { poetic, cell, cols, rows, theme, rippleStamp, rippleOverlay } = this;
+    const rFrame = ++this.rippleFrame;
+    const invCell = 1 / cell;
+    const cellStep = cell * 0.95;
+    const wakeScale = Math.min(2.2, Math.sqrt(this.wake));
+
+    const rings = poetic.rings;
+    for (let rIdx = 0; rIdx < rings.length; rIdx++) {
+      const ring = rings[rIdx];
+      if (!ring.active || ring.env < 0.05) continue;
+      const radius = ring.radius;
+      const steps = clamp(Math.round((TAU * radius) / cellStep), 18, 128);
+      const seedBase = (ring.seed * 31) | 0;
+      for (let k = 0; k < steps; k++) {
+        const ang = (k / steps) * TAU;
+        const breath = 0.70 + 0.30 * Math.sin(ang * 3 + ring.seed) * Math.cos(ang * 2 - ring.seed * 0.7);
+        const amp = ring.env * breath * wakeScale;
+        if (amp < 0.085) continue;
+        const cosA = Math.cos(ang);
+        const sinA = Math.sin(ang);
+        const c = Math.floor((ring.x + cosA * radius) * invCell);
+        const r = Math.floor((ring.y + sinA * radius) * invCell);
+        if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+        const i = r * cols + c;
+        if (rippleStamp[i] === rFrame) continue;
+        rippleStamp[i] = rFrame;
+
+        const glyph = this.pickPoeticKanjiGlyph(amp, cosA, sinA, seedBase + k);
+        const color = at(theme.wake, clamp((amp - 0.085) * 1.45, 0, 1));
+        if (this.stamp[i] !== this.frame) {
+          this.put(i, LAYER_WAKE, 0.5, glyph, color);
+        } else if (this.layer[i] === LAYER_SHARK) {
+          if (this.depth[i] < 0.92 && amp > 0.16 && this.fill[i] !== '#f5f5f0') {
+            this.color[i] = at(theme.skin, clamp(0.65 + amp * 0.35, 0, 1));
+          }
+          if (this.depth[i] < 0.78 && amp > 0.22) {
+            rippleOverlay.push(i, glyph, color);
+          }
+        }
+      }
+    }
+
+    const motes = poetic.motes;
+    for (let mIdx = 0; mIdx < motes.length; mIdx++) {
+      const m = motes[mIdx];
+      if (!m.active) continue;
+      const u = m.age / m.life;
+      const fadeIn = u < 0.2 ? u / 0.2 : 1;
+      const twinkle = 0.52 + 0.48 * Math.sin(m.age * 4.4 + m.phase);
+      const amp = fadeIn * Math.pow(1 - u, 1.15) * twinkle * wakeScale;
+      if (amp < 0.09) continue;
+      const c = Math.floor(m.x * invCell);
+      const r = Math.floor(m.y * invCell);
+      if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+      const i = r * cols + c;
+      if (rippleStamp[i] === rFrame || this.stamp[i] === this.frame) continue;
+      rippleStamp[i] = rFrame;
+      const glyph = m.bright && amp > 0.46 ? "氵" : amp > 0.24 ? "丶" : "、";
+      const color = at(theme.wake, clamp((amp - 0.09) * 1.5, 0, 1));
+      this.put(i, LAYER_WAKE, 0.5, glyph, color);
+    }
+  }
+
   placeRipples() {
     if (this.wake <= 0 || !this.ripples.active || this.ripples.visibleCount === 0) return;
     const { ripples, cell, cols, rows, theme, rippleStamp, rippleOverlay } = this;
@@ -767,6 +871,7 @@ export class Painter {
 
   consumeEvents(ocean) {
     const { cell } = this;
+    const poeticMode = this.renderMode === "poetic";
     // Text effects stay within fully visible cells (the last row/column may be cut off).
     const cols = Math.floor(this.width / cell);
     const rows = Math.floor(this.height / cell);
@@ -776,21 +881,40 @@ export class Painter {
       if (e.kind === "eat") {
         this.addFx(col, row, EAT, 0, 0.9);
         for (const [dc, dr] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) this.addFx(col + dc, row + dr, SPARK, 0.04, 0.45);
-        this.splashEnergy(e.x, e.y, 2, 0.8);
-        if (this.wake > 0) this.ripples.impulse(e.x, e.y, 30, 0.85);
+        if (this.wake > 0) {
+          if (poeticMode) {
+            this.poetic.whisper(e.x, e.y, 0.55, true);
+          } else {
+            this.splashEnergy(e.x, e.y, 2, 0.8);
+            this.ripples.impulse(e.x, e.y, 30, 0.85);
+          }
+        }
         const text = [...SFX.chomp];
         const start = clamp(col + 1, 0, cols - text.length);
         const r = clamp(row - 1, 0, rows - 1);
         text.forEach((ch, k) => this.addFx(start + k, r, ch, k * 0.06, 1.2));
       } else if (e.kind === "splash") {
-        const text = [...SFX.splash];
-        const start = clamp(col - 1, 0, cols - text.length);
-        const r = clamp(row - 2, 0, rows - 1);
-        text.forEach((ch, k) => this.addFx(start + k, r, ch, k * 0.06, 1));
-        this.splashEnergy(e.x, e.y, 5, 1.4);
-        if (this.wake > 0) this.ripples.impulse(e.x, e.y, e.radius ?? 42, e.strength ?? 1.35);
+        if (!poeticMode) {
+          const text = [...SFX.splash];
+          const start = clamp(col - 1, 0, cols - text.length);
+          const r = clamp(row - 2, 0, rows - 1);
+          text.forEach((ch, k) => this.addFx(start + k, r, ch, k * 0.06, 1));
+          this.splashEnergy(e.x, e.y, 5, 1.4);
+          if (this.wake > 0) this.ripples.impulse(e.x, e.y, e.radius ?? 42, e.strength ?? 1.35);
+        } else if (this.wake > 0) {
+          this.poetic.stone(e.x, e.y, clamp((e.strength ?? 1.35) / 1.45, 0.5, 1.15));
+        }
       } else if (this.wake > 0) {
-        if (e.kind === "dive") {
+        if (poeticMode) {
+          if (e.kind === "dive") {
+            if ((e.strength ?? 1) >= 0.95) this.poetic.diveHalo(e.x, e.y, e.strength ?? 0.95);
+            else this.poetic.whisper(e.x, e.y, 0.36, true);
+          } else if (e.kind === "drag") {
+            this.poetic.skim(e.x0 ?? e.x, e.y0 ?? e.y, e.x, e.y, e.strength ?? 0.55);
+          } else if (e.kind === "ripple") {
+            this.poetic.whisper(e.x, e.y, e.strength ?? 0.42, false);
+          }
+        } else if (e.kind === "dive") {
           this.splashEnergy(e.x, e.y, 3, 0.9);
           this.ripples.impulse(e.x, e.y, e.radius ?? 34, e.strength ?? 0.95);
         } else if (e.kind === "drag") {

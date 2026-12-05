@@ -9,6 +9,7 @@ const bundled = await build({
       export { World, SHARK_NODES } from './vendor/ascii-sharks/world.ts';
       export { AsciiRenderer } from './vendor/ascii-sharks/renderer.ts';
       export { RippleField } from './vendor/ascii-sharks/ripples.ts';
+      export { PoeticField } from './vendor/ascii-sharks/poetic.ts';
       export { Painter } from './vendor/ascii-kanji-sharks/painter.js';
     `,
     resolveDir: process.cwd(),
@@ -17,7 +18,7 @@ const bundled = await build({
   write: false,
   format: 'esm',
 })
-const { World, SHARK_NODES, AsciiRenderer, RippleField, Painter } = await import(
+const { World, SHARK_NODES, AsciiRenderer, RippleField, PoeticField, Painter } = await import(
   'data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64')
 )
 
@@ -166,4 +167,111 @@ test('AsciiRenderer and Kanji Painter draw wavefront glyphs when wake > 0 and st
   world.splash(400, 300)
   for (let i = 0; i < 6; i++) painter.render(world, 1 / 30)
   assert.ok(painter.touched.some(i => ['丶', '氵', '紋', '波', '漣', '漪'].includes(painter.glyph[i])), 'Kanji mode draws physical ripple glyphs')
+})
+
+test('PoeticField blooms ease-out multi-echo rings, enforces skim spacing, and auto-sleeps', () => {
+  const field = new PoeticField()
+  field.resize(1280, 800)
+  assert.equal(field.active, false)
+
+  // Stone drop spawns 3 staggered concentric echo rings + drifting motes.
+  field.stone(640, 400, 1.0)
+  assert.equal(field.active, true)
+  field.step(0.1)
+  assert.equal(field.activeRingCount, 3)
+  assert.ok(field.activeMoteCount >= 4)
+
+  // Ease-out expansion: radius grows faster early than late.
+  const primary = field.rings.find(r => r.active && r.age >= 0)
+  const rEarly0 = primary.radius
+  field.step(0.5)
+  const deltaEarly = primary.radius - rEarly0
+  field.step(1.2)
+  const rLate0 = primary.radius
+  field.step(0.5)
+  const deltaLate = primary.radius - rLate0
+  assert.ok(deltaEarly > deltaLate, `Ease-out ring should slow down as it fades (${deltaEarly.toFixed(1)} > ${deltaLate.toFixed(1)})`)
+
+  // Skim enforces spatial spacing so gentle pointer movement doesn't spam overlapping rings.
+  field.clear()
+  field.skim(100, 100, 110, 100, 0.5)
+  field.step(0.05)
+  const countAfterFirst = field.activeRingCount
+  field.skim(110, 100, 120, 100, 0.5)
+  field.step(0.05)
+  assert.equal(field.activeRingCount, countAfterFirst, 'Tiny move below spacing threshold does not spam rings')
+  field.skim(120, 100, 200, 100, 0.5)
+  field.step(0.05)
+  assert.ok(field.activeRingCount > countAfterFirst, 'Spaced move spawns next poetic stepping ring')
+
+  // Stress test pool recycling: counts stay strictly bounded.
+  for (let i = 0; i < 60; i++) field.stone(200 + i * 10, 300, 1.0)
+  field.step(0.05)
+  assert.ok(field.activeRingCount <= 16)
+  assert.ok(field.activeMoteCount <= 36)
+
+  // After sufficient time, all rings and motes finish and field sleeps at 0 cost.
+  for (let i = 0; i < 60; i++) field.step(0.1)
+  assert.equal(field.active, false, 'PoeticField auto-sleeps when all echoes fade')
+  assert.equal(field.activeRingCount, 0)
+  assert.equal(field.activeMoteCount, 0)
+})
+
+test('renderMode switches cleanly between physics and poetic in ASCII, Hanzi, and Kanji modes', t => {
+  assert.equal(defaults.renderMode, 'physics')
+  assert.equal(normalize({ renderMode: 'poetic' }).renderMode, 'poetic')
+  assert.equal(normalize({ renderMode: 'physics' }).renderMode, 'physics')
+  assert.equal(normalize({ renderMode: 'invalid' }).renderMode, 'physics')
+
+  const drawn = []
+  const ctx = new Proxy({
+    fillText(glyph) { drawn.push(glyph) },
+    getImageData: () => ({ data: new Uint8ClampedArray(64 * 64 * 4) }),
+    measureText: () => ({ actualBoundingBoxAscent: 12, actualBoundingBoxDescent: 3 }),
+  }, { get: (o, k) => o[k] ?? (() => {}), set: (o, k, v) => { o[k] = v; return true } })
+  const createCanvas = () => ({ getContext: () => ctx })
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const prevStyle = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle')
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: createCanvas } })
+  Object.defineProperty(globalThis, 'getComputedStyle', { configurable: true, value: () => ({ fontFamily: 'monospace' }) })
+  t.after(() => {
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc); else delete globalThis.document
+    if (prevStyle) Object.defineProperty(globalThis, 'getComputedStyle', prevStyle); else delete globalThis.getComputedStyle
+  })
+
+  // ASCII poetic mode: draws curved arcs / poetic glyphs without filling energy grid.
+  const world = new World([], 0)
+  world.renderMode = 'poetic'
+  world.resize(800, 600, 8, 12)
+  const ascii = new AsciiRenderer(createCanvas(), true, 1, 0, 1, 'ascii')
+  ascii.resize(800, 600, 1)
+  ascii.setTheme(true, 0, 1, '#4d6bfe', false, 'primary', 'poetic')
+  world.splash(400, 300)
+  drawn.length = 0
+  for (let i = 0; i < 8; i++) ascii.render(world, 1 / 20)
+  assert.ok(drawn.some(g => ['(', ')', '~', '-', '/', '\\', '·', '*', '+'].includes(g)), 'ASCII poetic mode draws arc & glint glyphs')
+
+  // wake = 0 suppresses poetic ripples completely.
+  ascii.setTheme(true, 0, 0, '#4d6bfe', false, 'primary', 'poetic')
+  world.splash(400, 300)
+  drawn.length = 0
+  ascii.render(world, 1 / 20)
+  assert.equal(drawn.length, 0, 'wake=0 draws no poetic ripples')
+
+  // Hanzi poetic mode: draws bundled calligraphic strokes / water accents.
+  const hanzi = new AsciiRenderer(createCanvas(), true, 1, 0, 1, 'hanzi')
+  hanzi.resize(800, 600, 1)
+  hanzi.setTheme(true, 0, 1, '#4d6bfe', false, 'primary', 'poetic')
+  world.splash(400, 300)
+  drawn.length = 0
+  for (let i = 0; i < 8; i++) hanzi.render(world, 1 / 20)
+  assert.ok(drawn.some(g => ['一', '丨', '丿', '丶', '〜', '·', '、', '汐', '氵', '水', '浪', '潮'].includes(g)), 'Hanzi poetic mode draws bundled calligraphic water strokes')
+
+  // Kanji poetic mode: draws bundled calligraphic Kanji strokes.
+  const painter = new Painter(createCanvas(), 1)
+  painter.resize(800, 600, 1)
+  painter.setTheme(true, 0, 1, '#4d6bfe', 'primary', 'poetic')
+  world.splash(400, 300)
+  for (let i = 0; i < 8; i++) painter.render(world, 1 / 20)
+  assert.ok(painter.touched.some(i => ['一', '丨', 'ノ', '丶', '〜', '、', '汐', '氵', '氷', '永', '浪', '潮'].includes(painter.glyph[i])), 'Kanji poetic mode draws bundled calligraphic strokes')
 })

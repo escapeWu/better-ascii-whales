@@ -1,3 +1,4 @@
+import type { RenderMode } from "./poetic";
 import { AsciiRenderer } from "./renderer";
 import { World, type SharkSpec } from "./world";
 
@@ -37,12 +38,13 @@ export class OceanEngine {
   private intersectionObserver: IntersectionObserver;
   private disposed = false;
 
-  constructor(private canvas: HTMLCanvasElement, sharks?: SharkSpec[], private speed = 1, dark = false, gridScale = 1, gridOpacity = .05, fishCount?: number, wake = 1, color = '#4d6bfe', glyphMode: 'ascii' | 'hanzi' | 'kanji' = 'ascii', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1, interactive = true) {
+  constructor(private canvas: HTMLCanvasElement, sharks?: SharkSpec[], private speed = 1, dark = false, gridScale = 1, gridOpacity = .05, fishCount?: number, wake = 1, color = '#4d6bfe', glyphMode: 'ascii' | 'hanzi' | 'kanji' = 'ascii', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1, interactive = true, renderMode: RenderMode = 'physics') {
     this.world = new World(sharks, fishCount);
     this.world.interactive = interactive;
+    this.world.renderMode = renderMode;
     this.renderer = glyphMode === 'kanji' ? new Painter(canvas, gridScale) : new AsciiRenderer(canvas, dark, gridScale, gridOpacity, wake, glyphMode);
-    if (this.renderer instanceof AsciiRenderer) this.renderer.setTheme(dark, gridOpacity, wake, color, colorfulShimmer, eyeColor);
-    else this.renderer.setTheme(dark, gridOpacity, wake, color, eyeColor);
+    if (this.renderer instanceof AsciiRenderer) this.renderer.setTheme(dark, gridOpacity, wake, color, colorfulShimmer, eyeColor, renderMode);
+    else this.renderer.setTheme(dark, gridOpacity, wake, color, eyeColor, renderMode);
     this.renderer.bodySwing = bodySwing;
     this.world.turnAgility = turnAgility;
     this.world.tailFrequency = tailFrequency;
@@ -94,19 +96,20 @@ export class OceanEngine {
     this.renderer.dispose();
   }
 
-  setAppearance(speed: number, dark: boolean, gridOpacity = .05, wake = 1, color = '#4d6bfe', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1, interactive = true) {
+  setAppearance(speed: number, dark: boolean, gridOpacity = .05, wake = 1, color = '#4d6bfe', colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', bodySwing = 1, turnAgility = 1, tailFrequency = 1, interactive = true, renderMode: RenderMode = this.world.renderMode) {
     this.speed = speed;
     this.renderer.bodySwing = bodySwing;
     this.world.turnAgility = turnAgility;
     this.world.tailFrequency = tailFrequency;
     this.world.interactive = interactive;
+    this.world.renderMode = renderMode;
     if (!interactive) {
       this.world.pointer.active = false;
       this.world.pointer.down = false;
       this.world.lures.length = 0;
     }
-    if (this.renderer instanceof AsciiRenderer) this.renderer.setTheme(dark, gridOpacity, wake, color, colorfulShimmer, eyeColor);
-    else this.renderer.setTheme(dark, gridOpacity, wake, color, eyeColor);
+    if (this.renderer instanceof AsciiRenderer) this.renderer.setTheme(dark, gridOpacity, wake, color, colorfulShimmer, eyeColor, renderMode);
+    else this.renderer.setTheme(dark, gridOpacity, wake, color, eyeColor, renderMode);
     this.dirty = true;
     if (this.reducedMotion.matches) this.drawStill();
   }

@@ -10,7 +10,9 @@ import { createCanvasController, heroStyles } from './background.mjs'
 const en = {
   title: 'ASCII Whales', description: 'Let whales drift through the quiet, and thoughts rise to the surface.',
   enabled: 'Show ocean', enabledHint: 'Renders on the blank start screen only; stops drawing and releases canvas resources once you enter a session.',
-  interactive: 'Pointer & water physics', interactiveHint: 'Hover softly to draw curious whales, swipe fast to startle them, drag to stir Kelvin wakes, click water to drop ripple lures, or tap a whale to make it dive.',
+  renderMode: 'Render mode', physics: 'Water physics', poetic: 'Poetic ripples',
+  renderModeHint: 'Water physics: 2D shallow-water PDE with wave interference and caustics. Poetic ripples: non-physical ease-out echo rings, drifting glints, and calm ink-wash restraint with even lower overhead.',
+  interactive: 'Pointer & water interaction', interactiveHint: 'Hover softly to draw curious whales, swipe fast to startle them, drag to trace ripples, click water to drop lures, or tap a whale to make it dive.',
   count: 'Whale count', speed: 'Swimming speed', bodySwing: 'Body swing amplitude', turnAgility: 'Turning agility', tailFrequency: 'Tail-beat frequency', size: 'Whale size', opacity: 'Opacity',
   species: 'Whale species', humpback: 'Humpback', orca: 'Orca',
   eyeColor: 'Eye background', primary: 'Follow main color', black: 'Black', white: 'White',
@@ -31,7 +33,9 @@ const en = {
 const zh: typeof en = {
   title: 'ASCII 鲸鱼', description: '让鲸群游过留白，让思绪慢慢浮出水面。',
   enabled: '显示海洋', enabledHint: '仅在空白首屏显示动画；进入对话会话后自动停止绘制并释放画布资源。',
-  interactive: '鼠标与水面物理互动', interactiveHint: '轻移吸引鲸鱼好奇绕游上浮，快速划过触发惊扰甩尾，拖拽划出 V 形水波，点水面投石涟漪，轻拍鲸背使其下潜。',
+  renderMode: '渲染模式', physics: '物理水波', poetic: '诗意涟漪',
+  renderModeHint: '物理水波：2D 浅水波方程模拟真实扩散、干涉与鲸背焦散。诗意涟漪：非物理的写意同心圆纹、微光散落与从容留白，开销更低。',
+  interactive: '鼠标与水面互动', interactiveHint: '轻移吸引鲸鱼好奇绕游上浮，快速划过触发惊扰甩尾，拖拽划开水纹，点水面投石生澜，轻拍鲸背使其下潜。',
   count: '鲸鱼数量', speed: '游动速度', bodySwing: '身体摆动幅度', turnAgility: '转弯灵活度', tailFrequency: '摆尾频率', size: '鲸鱼大小', opacity: '透明度',
   species: '鲸鱼种类', humpback: '座头鲸', orca: '虎鲸',
   eyeColor: '眼睛底色', primary: '跟随主色', black: '黑色', white: '白色',
@@ -204,10 +208,10 @@ export function apply(ctx: Context) {
     </div>
     const toggle = (key: 'enabled' | 'interactive' | 'glass' | 'colorfulShimmer', desc?: string, disabled = false) =>
       row(t(key), <Switch label={t(key)} disabled={disabled} checked={value[key]} onChange={on => save({ ...value, [key]: on })}/>, desc)
-    const choice = <K extends 'species' | 'glyphMode' | 'fontSource' | 'eyeColor'>(key: K, options: readonly (typeof defaults)[K][], label = key) =>
-      row(t(label), <div role="group" aria-label={t(label)} className="w-controls">
-        {options.map(option => <Button key={option} aria-pressed={value[key] === option} variant={value[key] === option ? 'primary' : undefined} onClick={() => save({ ...value, [key]: option })}>{t(option as keyof typeof en)}</Button>)}
-      </div>)
+    const choice = <K extends 'species' | 'glyphMode' | 'fontSource' | 'eyeColor' | 'renderMode'>(key: K, options: readonly (typeof defaults)[K][], label: keyof typeof en = key, desc?: string, disabled = false) =>
+      row(t(label), <div role="group" aria-label={t(label)} className={`w-controls${disabled ? ' w-disabled' : ''}`}>
+        {options.map(option => <Button key={option} disabled={disabled} aria-pressed={value[key] === option} variant={value[key] === option ? 'primary' : undefined} onClick={() => save({ ...value, [key]: option })}>{t(option as keyof typeof en)}</Button>)}
+      </div>, desc)
     const glassGroup = (key: keyof typeof glassKeys) => <div key={key}>
       {toggle(key, undefined, !value.enabled)}
       <div className="w-sub">{numbers(glassKeys[key] as (keyof typeof ranges)[], !value.enabled || !value[key])}</div>
@@ -220,6 +224,7 @@ export function apply(ctx: Context) {
       <div className="w-section">{t('sectionDisplay')}</div>
       <div className="w-card">
         {toggle('enabled', t('enabledHint'))}
+        {choice('renderMode', ['physics', 'poetic'], 'renderMode', t('renderModeHint'), !value.enabled)}
         {toggle('interactive', t('interactiveHint'), !value.enabled)}
         {glassGroup('glass')}
       </div>

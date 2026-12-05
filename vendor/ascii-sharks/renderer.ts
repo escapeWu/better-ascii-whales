@@ -8,7 +8,8 @@
  */
 import { cellSize } from "./cells";
 import { GlyphSheet } from "./glyph-sheet";
-import { clamp, hash3, smoothstep } from "./math";
+import { clamp, hash3, smoothstep, TAU } from "./math";
+import { PoeticField, type RenderMode } from "./poetic";
 import { RippleField } from "./ripples";
 import { SHARK_NODES, type Shark, type SharkKind, type World } from "./world";
 
@@ -18,6 +19,7 @@ const ALPHA_LEVELS = 6;
 const FISH_ALPHAS = [0.28, 0.42, 0.58, 0.74, 0.9];
 const RIPPLE_ALPHAS = [0.32, 0.52, 0.74, 0.92];
 const HANZI_RIPPLES = ["丶", "氵", "纹", "波", "涟", "漪"];
+const POETIC_HANZI_ACCENTS = ["汐", "氵", "水", "浪", "潮"];
 
 // Dot colour classes: blue, green, red, pale; the last entry is the cyan wake.
 const DOT_RGB: [number, number, number][] = [
@@ -304,7 +306,10 @@ export class AsciiRenderer {
   private wakeBuckets: number[][] = Array.from({ length: ALPHA_LEVELS }, () => []);
   private wakeStyles: string[] = [];
   private ripples = new RippleField();
+  private poetic = new PoeticField();
+  private renderMode: RenderMode = "physics";
   private rippleStamp = new Uint32Array(0);
+  private rippleGlow = new Uint8Array(0);
   private rippleFrame = 0;
   private rippleStyles: string[] = [];
   private rippleOverStyles: string[] = [];
@@ -412,10 +417,20 @@ export class AsciiRenderer {
     }
   }
 
-  setTheme(dark: boolean, gridOpacity = this.gridOpacity, wake = this.wake, color?: string, colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary') {
+  setTheme(dark: boolean, gridOpacity = this.gridOpacity, wake = this.wake, color?: string, colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary', renderMode: RenderMode = this.renderMode) {
     this.dark = dark;
     this.gridOpacity = gridOpacity;
     this.wake = wake;
+    if (renderMode !== this.renderMode) {
+      this.renderMode = renderMode;
+      this.ripples.clear();
+      this.poetic.clear();
+      if (renderMode === "poetic") {
+        this.energy.fill(0);
+        this.hasEnergy = false;
+        this.wakeCells.length = 0;
+      }
+    }
     if (color) this.rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
     for (let level = 0; level < 256; level++) {
       const light = clamp((level - 120) / (level < 120 ? 120 : 135), -1, 1);
@@ -439,7 +454,10 @@ export class AsciiRenderer {
     const rippleRgb = this.rgb.map(c => Math.round(dark ? Math.min(255, c * 0.5 + 145) : c * 0.78));
     this.rippleStyles = RIPPLE_ALPHAS.map(a => `rgba(${rippleRgb.join(',')},${a.toFixed(2)})`);
     this.rippleOverStyles = RIPPLE_ALPHAS.map(a => `rgba(${rippleRgb.join(',')},${(a * 0.65).toFixed(2)})`);
-    if (wake <= 0) this.ripples.clear();
+    if (wake <= 0) {
+      this.ripples.clear();
+      this.poetic.clear();
+    }
     this.paintBackground();
   }
 
@@ -486,8 +504,10 @@ export class AsciiRenderer {
     this.sharkShadow = new Uint8Array(n);
     this.fishStamp = new Uint32Array(n);
     this.rippleStamp = new Uint32Array(n);
+    this.rippleGlow = new Uint8Array(n);
     this.rippleFrame = 0;
     this.ripples.resize(width, height);
+    this.poetic.resize(width, height);
     this.rowMinC = new Int32Array(this.rows);
     this.rowMaxC = new Int32Array(this.rows);
 
@@ -532,8 +552,12 @@ export class AsciiRenderer {
     this.consumeEvents(world);
     this.rasterizeSharks(world.sharks, t);
     if (this.wake > 0) {
-      this.depositWake(world);
-      this.ripples.step(dt, 0.06);
+      if (this.renderMode === "poetic") {
+        this.poetic.step(dt);
+      } else {
+        this.depositWake(world);
+        this.ripples.step(dt, 0.06);
+      }
     }
     this.diffuse(dt);
 
@@ -544,7 +568,9 @@ export class AsciiRenderer {
     }
 
     this.markFish(world);
-    if (this.wake > 0 && this.ripples.active) {
+    if (this.wake > 0 && this.renderMode === "poetic" && this.poetic.active) {
+      this.collectPoeticRipples();
+    } else if (this.wake > 0 && this.renderMode === "physics" && this.ripples.active) {
       this.collectRipples();
     } else {
       this.rippleWaterCell.length = 0;
@@ -602,17 +628,33 @@ export class AsciiRenderer {
   }
 
   private consumeEvents(world: World) {
+    const poeticMode = this.renderMode === "poetic";
     for (const e of world.events) {
       if (e.kind === "eat") {
         this.stamp(this.heat, e.x, e.y, 2, 1);
         this.hasHeat = true;
         if (this.wake > 0) {
-          this.stamp(this.energy, e.x, e.y, 3, 0.9);
-          this.hasEnergy = true;
-          this.ripples.impulse(e.x, e.y, 30, 0.85);
+          if (poeticMode) {
+            this.poetic.whisper(e.x, e.y, 0.55, true);
+          } else {
+            this.stamp(this.energy, e.x, e.y, 3, 0.9);
+            this.hasEnergy = true;
+            this.ripples.impulse(e.x, e.y, 30, 0.85);
+          }
         }
       } else if (this.wake > 0) {
-        if (e.kind === "splash") {
+        if (poeticMode) {
+          if (e.kind === "splash") {
+            this.poetic.stone(e.x, e.y, clamp((e.strength ?? 1.35) / 1.45, 0.5, 1.15));
+          } else if (e.kind === "dive") {
+            if ((e.strength ?? 1) >= 0.95) this.poetic.diveHalo(e.x, e.y, e.strength ?? 0.95);
+            else this.poetic.whisper(e.x, e.y, 0.36, true);
+          } else if (e.kind === "drag") {
+            this.poetic.skim(e.x0 ?? e.x, e.y0 ?? e.y, e.x, e.y, e.strength ?? 0.55);
+          } else if (e.kind === "ripple") {
+            this.poetic.whisper(e.x, e.y, e.strength ?? 0.42, false);
+          }
+        } else if (e.kind === "splash") {
           this.stamp(this.energy, e.x, e.y, 6, 1.4);
           this.hasEnergy = true;
           this.ripples.impulse(e.x, e.y, e.radius ?? 42, e.strength ?? 1.35);
@@ -661,7 +703,7 @@ export class AsciiRenderer {
   /** Blur + decay so wakes spread out like ripples and fade. */
   private diffuse(dt: number) {
     this.wakeCells.length = 0;
-    if (this.wake > 0 && this.hasEnergy) {
+    if (this.renderMode === "physics" && this.wake > 0 && this.hasEnergy) {
       const { cols, rows, energy, energyTmp: tmp, wake } = this;
       const factor = 0.125 * Math.exp(-dt * 1.5);
       const wakeThreshold = 0.45 / wake;
@@ -1177,12 +1219,16 @@ export class AsciiRenderer {
         glyph = glyphs.skin[clamp(Math.floor((1 - shade) * (glyphs.skin.length - .01)) + jitter, 0, glyphs.skin.length - 1)];
       }
       level *= dim;
-      if (this.wake > 0 && this.ripples.active && sharkDepth[i] < 0.92 && flag !== FLAG_WHITE && flag !== FLAG_EYE) {
-        const rx = (x * this.ripples.invCellPx) | 0;
-        const ry = (y * this.ripples.invCellPx) | 0;
-        if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
-          const wh = this.ripples.curr[ry * this.ripples.gw + rx];
-          if (wh > 0.035) level = Math.min(255, level + wh * (1.02 - sharkDepth[i]) * 56);
+      if (this.wake > 0 && sharkDepth[i] < 0.92 && flag !== FLAG_WHITE && flag !== FLAG_EYE) {
+        if (this.renderMode === "physics" && this.ripples.active) {
+          const rx = (x * this.ripples.invCellPx) | 0;
+          const ry = (y * this.ripples.invCellPx) | 0;
+          if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
+            const wh = this.ripples.curr[ry * this.ripples.gw + rx];
+            if (wh > 0.035) level = Math.min(255, level + wh * (1.02 - sharkDepth[i]) * 56);
+          }
+        } else if (this.renderMode === "poetic" && this.poetic.active && this.rippleStamp[i] === this.rippleFrame && this.rippleGlow[i] > 0) {
+          level = Math.min(255, level + (this.rippleGlow[i] / 255) * (1.02 - sharkDepth[i]) * 52);
         }
       }
       if (this.sharkGlyph[i]) glyph = String.fromCharCode(this.sharkGlyph[i]);
@@ -1258,14 +1304,18 @@ export class AsciiRenderer {
         glyph = glyphs.skin[clamp(Math.floor((1 - shade) * (glyphs.skin.length - .01)) + jitter, 0, glyphs.skin.length - 1)];
       }
       level *= dim;
-      if (this.wake > 0 && this.ripples.active && sharkDepth[i] < 0.92 && flag !== FLAG_WHITE && flag !== FLAG_EYE) {
-        const col = i % cols;
-        const row = (i / cols) | 0;
-        const rx = ((col * cw) * this.ripples.invCellPx) | 0;
-        const ry = ((row * ch) * this.ripples.invCellPx) | 0;
-        if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
-          const wh = this.ripples.curr[ry * this.ripples.gw + rx];
-          if (wh > 0.035) level = Math.min(255, level + wh * (1.02 - sharkDepth[i]) * 56);
+      if (this.wake > 0 && sharkDepth[i] < 0.92 && flag !== FLAG_WHITE && flag !== FLAG_EYE) {
+        if (this.renderMode === "physics" && this.ripples.active) {
+          const col = i % cols;
+          const row = (i / cols) | 0;
+          const rx = ((col * cw) * this.ripples.invCellPx) | 0;
+          const ry = ((row * ch) * this.ripples.invCellPx) | 0;
+          if (rx > 0 && ry > 0 && rx < this.ripples.gw - 1 && ry < this.ripples.gh - 1) {
+            const wh = this.ripples.curr[ry * this.ripples.gw + rx];
+            if (wh > 0.035) level = Math.min(255, level + wh * (1.02 - sharkDepth[i]) * 56);
+          }
+        } else if (this.renderMode === "poetic" && this.poetic.active && this.rippleStamp[i] === this.rippleFrame && this.rippleGlow[i] > 0) {
+          level = Math.min(255, level + (this.rippleGlow[i] / 255) * (1.02 - sharkDepth[i]) * 52);
         }
       }
       if (this.sharkGlyph[i]) glyph = String.fromCharCode(this.sharkGlyph[i]);
@@ -1428,6 +1478,127 @@ export class AsciiRenderer {
         const row = (i / cols) | 0;
         ctx.fillRect(Math.round(col * cw + xOff), Math.round(row * ch + yOff), size, size);
       }
+    }
+  }
+
+  /** Choose a poetic arc glyph for concentric rings using only bundled font subsets. */
+  private pickPoeticRingGlyph(amp: number, cosA: number, sinA: number, radius: number, seedIdx: number) {
+    if (this.glyphMode === "hanzi") {
+      if (amp < 0.17) return (seedIdx & 1) ? "丶" : "·";
+      if (amp > 0.44 && (seedIdx % 9) === 0) {
+        return POETIC_HANZI_ACCENTS[seedIdx % POETIC_HANZI_ACCENTS.length];
+      }
+      const ax = cosA < 0 ? -cosA : cosA;
+      const ay = sinA < 0 ? -sinA : sinA;
+      if (ay > ax * 2.05) return amp > 0.34 ? "〜" : "一";
+      if (ax > ay * 2.05) return "丨";
+      return cosA * sinA > 0 ? "丿" : "丶";
+    }
+    if (amp < 0.16) return (seedIdx & 1) ? "·" : ".";
+    const ax = cosA < 0 ? -cosA : cosA;
+    const ay = sinA < 0 ? -sinA : sinA;
+    if (amp < 0.23) return (seedIdx % 3 === 0) ? "'" : (ax > ay ? ":" : "·");
+    if (ax > ay * 2.0) {
+      if (radius < 115) return cosA < 0 ? "(" : ")";
+      return amp > 0.34 ? "|" : ":";
+    }
+    if (ay > ax * 2.0) return amp > 0.34 ? "~" : "-";
+    return cosA * sinA > 0 ? "/" : "\\";
+  }
+
+  /**
+   * Project poetic concentric echo rings and drifting glints onto display cells
+   * in O(ring perimeter + mote count) with zero per-frame allocations.
+   */
+  private collectPoeticRipples() {
+    const {
+      poetic, cols, rows, cw, ch, sharkFlag, sharkDepth, fishStamp, frameId,
+      rippleStamp, rippleGlow, rippleStyles, rippleOverStyles,
+      rippleWaterCell, rippleWaterChar, rippleWaterStyle,
+      rippleOverCell, rippleOverChar, rippleOverStyle,
+    } = this;
+    rippleWaterCell.length = 0;
+    rippleWaterChar.length = 0;
+    rippleWaterStyle.length = 0;
+    rippleOverCell.length = 0;
+    rippleOverChar.length = 0;
+    rippleOverStyle.length = 0;
+
+    const rFrame = ++this.rippleFrame;
+    const invCw = 1 / cw;
+    const invCh = 1 / ch;
+    const cellStep = Math.min(cw, ch) * 0.95;
+    const wakeScale = Math.min(2.2, Math.sqrt(this.wake));
+
+    const rings = poetic.rings;
+    for (let rIdx = 0; rIdx < rings.length; rIdx++) {
+      const ring = rings[rIdx];
+      if (!ring.active || ring.env < 0.05) continue;
+      const radius = ring.radius;
+      const steps = clamp(Math.round((TAU * radius) / cellStep), 18, 128);
+      const seedBase = (ring.seed * 31) | 0;
+      for (let k = 0; k < steps; k++) {
+        const ang = (k / steps) * TAU;
+        // Gentle calligraphic brush-pressure variation so rings breathe rather than look mechanical.
+        const breath = 0.70 + 0.30 * Math.sin(ang * 3 + ring.seed) * Math.cos(ang * 2 - ring.seed * 0.7);
+        const amp = ring.env * breath * wakeScale;
+        if (amp < 0.085) continue;
+        const cosA = Math.cos(ang);
+        const sinA = Math.sin(ang);
+        const c = Math.floor((ring.x + cosA * radius) * invCw);
+        const r = Math.floor((ring.y + sinA * radius) * invCh);
+        if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+        const i = r * cols + c;
+        if (rippleStamp[i] === rFrame) continue;
+        rippleStamp[i] = rFrame;
+        rippleGlow[i] = 0;
+
+        const level = clamp(Math.floor((amp - 0.07) * 7.8), 0, RIPPLE_ALPHAS.length - 1);
+        const chGlyph = this.pickPoeticRingGlyph(amp, cosA, sinA, radius, seedBase + k);
+        const sf = sharkFlag[i];
+        if (sf === 0) {
+          if (fishStamp[i] === frameId) continue;
+          rippleWaterCell.push(i);
+          rippleWaterChar.push(chGlyph);
+          rippleWaterStyle.push(rippleStyles[level]);
+        } else {
+          if (sharkDepth[i] < 0.92) {
+            rippleGlow[i] = Math.min(255, Math.round(amp * 180));
+          }
+          if (sharkDepth[i] < 0.78 && amp > 0.22) {
+            rippleOverCell.push(i);
+            rippleOverChar.push(chGlyph);
+            rippleOverStyle.push(rippleOverStyles[level]);
+          }
+        }
+      }
+    }
+
+    const motes = poetic.motes;
+    const hanzi = this.glyphMode === "hanzi";
+    for (let mIdx = 0; mIdx < motes.length; mIdx++) {
+      const m = motes[mIdx];
+      if (!m.active) continue;
+      const u = m.age / m.life;
+      const fadeIn = u < 0.2 ? u / 0.2 : 1;
+      const twinkle = 0.52 + 0.48 * Math.sin(m.age * 4.4 + m.phase);
+      const amp = fadeIn * Math.pow(1 - u, 1.15) * twinkle * wakeScale;
+      if (amp < 0.09) continue;
+      const c = Math.floor(m.x * invCw);
+      const r = Math.floor(m.y * invCh);
+      if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+      const i = r * cols + c;
+      if (rippleStamp[i] === rFrame || sharkFlag[i] !== 0 || fishStamp[i] === frameId) continue;
+      rippleStamp[i] = rFrame;
+      rippleGlow[i] = 0;
+
+      const level = clamp(Math.floor((amp - 0.07) * 7.5), 0, RIPPLE_ALPHAS.length - 1);
+      const glyph = hanzi
+        ? (m.bright && amp > 0.48 ? "丶" : amp > 0.26 ? "·" : "、")
+        : (m.bright && amp > 0.52 ? "*" : amp > 0.34 ? "+" : amp > 0.20 ? "·" : ".");
+      rippleWaterCell.push(i);
+      rippleWaterChar.push(glyph);
+      rippleWaterStyle.push(rippleStyles[level]);
     }
   }
 

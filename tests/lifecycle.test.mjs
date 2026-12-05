@@ -126,15 +126,20 @@ test('hero canvas controller reuses engine across appearance changes and fully d
   assert.equal(frames.size, 1)
   assertEngineListeners(1)
 
-  // Appearance updates reuse the existing engine without constructing observers or dropping the rAF loop.
+  // Appearance updates (including live renderMode switch) reuse the existing engine without dropping the rAF loop.
   const firstEngine = controller.engine
   const observerCount = observers.length
-  settings = { ...settings, color: '#ec4899', speed: 1.5, opacity: .6, wake: 2 }
+  settings = { ...settings, color: '#ec4899', speed: 1.5, opacity: .6, wake: 2, renderMode: 'poetic' }
   controller.sync(canvas, settings, true)
-  assert.equal(controller.engine, firstEngine, 'Appearance updates keep the running engine')
+  assert.equal(controller.engine, firstEngine, 'Appearance & renderMode updates keep the running engine')
+  assert.equal(controller.engine.world.renderMode, 'poetic')
   assert.equal(observers.length, observerCount)
   assert.equal(canvas.style.opacity, '0.6')
   assert.equal(frames.size, 1)
+  settings = { ...settings, renderMode: 'physics' }
+  controller.sync(canvas, settings, true)
+  assert.equal(controller.engine, firstEngine)
+  assert.equal(controller.engine.world.renderMode, 'physics')
 
   // Population / glyph / font changes cleanly dispose the previous engine and recreate one.
   for (const species of ['orca', 'humpback']) for (const glyphMode of ['hanzi', 'kanji', 'ascii']) {
