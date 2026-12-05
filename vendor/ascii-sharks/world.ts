@@ -19,6 +19,15 @@ import { pickSpecies, SPECIES } from "./species";
 
 export const SHARK_NODES = 20;
 
+/**
+ * Top-down perspective scale from normalized depth z ∈ [0, 1].
+ * z = 1.0 (surface) -> 1.00x; z = 0.6 (mid-water) -> 0.71x; z = 0.2 (deep/reef) -> 0.55x.
+ */
+export function depthScale(z: number): number {
+  const d = 1 - clamp(z, 0, 1);
+  return 1.15 / (1.15 + d * 1.18);
+}
+
 export type SharkKind = "whale" | "orca" | "classic" | "hammerhead" | "zebra" | "tiger" | "greathammer" | "mako" | "thresher" | "nurse";
 
 /** Which sharks to put in the water; size is relative to the biggest. */
@@ -70,10 +79,20 @@ export interface Shark {
   orbitRadius: number;
   target: Fish | null;
   retargetAt: number;
-  /** 0 far / dim → 1 near / bright (dynamically shifts when surfacing/diving). */
+  /** 0 far / deep seabed → 1 near / sunlit surface (dynamically shifts when diving/surfacing). */
   depth: number;
   /** Resting depth derived from initial size. */
   baseDepth: number;
+  /** Vertical velocity in normalized depth units per second (+ ascending, - diving). */
+  vz: number;
+  /** 3D pitch angle in radians (- nose diving deep, + nose rising to surface). */
+  pitch: number;
+  /** Per-spine-node normalized depth ∈ [0.15, 1] so diving propagates head-to-tail in 3D. */
+  nodeDepth: Float32Array;
+  /** Autonomous 3D diving/surfacing cycle phase (radians). */
+  divePhase: number;
+  /** Autonomous diving cycle period (seconds). */
+  divePeriod: number;
   /** Remaining seconds of dive response after being tapped on the back. */
   diveTimer: number;
   /** 0 calm → 1 startled by fast swipe or tap; decays smoothly. */
@@ -188,7 +207,10 @@ export class World {
       const y = H / 2 + Math.sin(a) * orbitRadius;
       const heading = a + (orbitDir * Math.PI) / 2;
       const nodes = new Float32Array(SHARK_NODES * 2);
-      const seg = length / (SHARK_NODES - 1);
+      const initDepth = clamp(size, 0.45, 1);
+      const nodeDepth = new Float32Array(SHARK_NODES);
+      nodeDepth.fill(initDepth);
+      const seg = (length / (SHARK_NODES - 1)) * depthScale(initDepth);
       for (let n = 0; n < SHARK_NODES; n++) {
         nodes[n * 2] = x - Math.cos(heading) * seg * n;
         nodes[n * 2 + 1] = y - Math.sin(heading) * seg * n;
@@ -208,8 +230,13 @@ export class World {
         orbitRadius,
         target: null,
         retargetAt: 0,
-        depth: size,
-        baseDepth: size,
+        depth: initDepth,
+        baseDepth: initDepth,
+        vz: 0,
+        pitch: 0,
+        nodeDepth,
+        divePhase: (i / Math.max(1, sharkCount)) * TAU + rand(-0.35, 0.35),
+        divePeriod: rand(18, 28),
         diveTimer: 0,
         startle: 0,
         curiosity: 0,
@@ -264,7 +291,8 @@ export class World {
       for (let k = 0; k < SHARK_NODES; k += 2) {
         const dx = x - nodes[k * 2];
         const dy = y - nodes[k * 2 + 1];
-        const r = k >= 4 && k <= 9 ? finR : bodyR;
+        const sc = depthScale(sh.nodeDepth[k]);
+        const r = (k >= 4 && k <= 9 ? finR : bodyR) * sc;
         if (dx * dx + dy * dy <= r * r) {
           matched = true;
           break;
@@ -282,7 +310,8 @@ export class World {
   splash(x: number, y: number) {
     const tapped = this.interactive ? this.hitTestShark(x, y) : null;
     if (tapped) {
-      tapped.diveTimer = 3.2;
+      tapped.diveTimer = 4.2;
+      tapped.vz = Math.min(tapped.vz, -0.34);
       tapped.startle = Math.max(tapped.startle, 0.55);
       tapped.curiosity = 0;
       const nodes = tapped.nodes;
@@ -827,12 +856,36 @@ export class World {
 
       sh.curiosity += ((curiousNow ? 1 : 0) - sh.curiosity) * Math.min(1, dt * (curiousNow ? 2.2 : 1.4));
 
-      // Smooth vertical depth transition: dive deeper when tapped, surface slightly when curious.
+      // 3D vertical depth kinematics:
+      // - Tapped on the back -> steep dive deep toward the coral reef.
+      // - Curious near hover/lure -> rise smoothly toward the surface.
+      // - Cruising freely -> autonomous sounding/surfacing cycle with realistic whale inertia.
+      sh.divePhase = (sh.divePhase + (TAU / sh.divePeriod) * dt) % TAU;
       const baseDepth = sh.baseDepth;
-      const targetDepth = sh.diveTimer > 0
-        ? Math.max(0.28, baseDepth - 0.36)
-        : clamp(baseDepth + sh.curiosity * 0.22, 0.3, Math.max(1, baseDepth));
-      sh.depth += (targetDepth - sh.depth) * Math.min(1, dt * (sh.diveTimer > 0 ? 3.2 : 1.6));
+      const prevDepth = sh.depth;
+      let targetDepth: number;
+      if (sh.diveTimer > 0) {
+        targetDepth = Math.max(0.18, Math.min(0.32, baseDepth - 0.48));
+      } else if (curiousNow || sh.curiosity > 0.25) {
+        targetDepth = clamp(Math.max(baseDepth + 0.24, 0.88), 0.55, 0.99);
+      } else {
+        // Asymmetric breath/dive curve: graceful surface glide, deliberate deep dive above the reef, then rise.
+        const wave = Math.sin(sh.divePhase) + 0.26 * Math.sin(sh.divePhase * 2 - 0.55);
+        const minDive = clamp(baseDepth * 0.30, 0.20, 0.34);
+        const maxSurf = clamp(baseDepth + 0.14, 0.78, 0.98);
+        const u = clamp(0.52 + 0.42 * wave, 0, 1);
+        targetDepth = minDive + (maxSurf - minDive) * u;
+        if (sh.startle > 0.25) {
+          targetDepth = Math.max(0.26, targetDepth - sh.startle * 0.22);
+        }
+      }
+      const stiff = sh.diveTimer > 0 ? 5.2 : (curiousNow ? 3.8 : 1.45);
+      const damp = sh.diveTimer > 0 ? 2.9 : (curiousNow ? 2.5 : 2.15);
+      const az = (targetDepth - sh.depth) * stiff - sh.vz * damp;
+      sh.vz = clamp(sh.vz + az * dt, -0.58, 0.48);
+      sh.depth = clamp(sh.depth + sh.vz * dt, 0.18, 1.0);
+      const targetPitch = clamp(Math.atan2(sh.vz * L * 0.74, Math.max(24, sh.speed)), -0.78, 0.68);
+      sh.pitch += (targetPitch - sh.pitch) * Math.min(1, dt * 4.5);
 
       // Give other sharks room.
       for (const other of sharks) {
@@ -888,11 +941,22 @@ export class World {
       sh.speed += (targetSpeed - sh.speed) * Math.min(1, dt * (sh.startle > 0.2 ? (poetic ? 2.3 : 3.2) : 1.1));
       sh.phase += beatDt * this.tailFrequency * (2 + (30 + L * 0.04) / 24) * (1 + sh.startle * (poetic ? 0.45 : 0.7));
 
-      // Periodic subtle surface ripples from shallow whales' tail flukes and hard turns.
+      // Surface-breaking bow ripple when ascending near the surface, plus periodic fluke ripples.
+      const tailDepth = sh.nodeDepth[SHARK_NODES - 1];
+      if (prevDepth < 0.85 && sh.depth >= 0.85 && sh.vz > 0.05 && sh.tailRippleCd <= 0.15) {
+        this.events.push({
+          kind: "ripple",
+          x: nodes[0],
+          y: nodes[1],
+          radius: 30,
+          strength: poetic ? 0.52 : 0.72,
+        });
+        sh.tailRippleCd = poetic ? 0.9 : 0.45;
+      }
       sh.tailRippleCd -= dt;
       if (sh.tailRippleCd <= 0) {
-        const nearSurface = clamp((sh.depth - 0.55) / 0.45, 0, 1);
-        const energy = nearSurface * (0.35 + clamp(Math.abs(sh.turn) * 0.65, 0, 0.7) + sh.startle * 0.85);
+        const nearSurface = clamp((tailDepth - 0.58) / 0.42, 0, 1);
+        const energy = nearSurface * (0.35 + clamp(Math.abs(sh.turn) * 0.65, 0, 0.7) + sh.startle * 0.85 + (sh.diveTimer > 2.8 ? 0.45 : 0));
         if (energy > (poetic ? 0.22 : 0.16)) {
           const tailIdx = (SHARK_NODES - 2) * 2;
           this.events.push({
@@ -908,21 +972,39 @@ export class World {
         }
       }
 
-      nodes[0] += Math.cos(sh.heading) * sh.speed * dt;
-      nodes[1] += Math.sin(sh.heading) * sh.speed * dt;
+      // 3D top-down projection of forward motion: diving foreshortens horizontal travel
+      // and deeper whales glide more slowly across screen pixels via perspective.
+      const headScale = depthScale(sh.depth);
+      const horizStep = sh.speed * Math.cos(sh.pitch) * headScale * dt;
+      nodes[0] += Math.cos(sh.heading) * horizStep;
+      nodes[1] += Math.sin(sh.heading) * horizStep;
 
-      // Follow-the-leader spine, with a stiffness limit per joint so the
-      // body bends into a C at most and never folds back on itself.
-      const seg = L / (SHARK_NODES - 1);
+      // Propagate depth head-to-tail along the 3D spine so a diving whale noses down
+      // first while its tail flukes trail near the surface before slipping under.
+      const seg3D = L / (SHARK_NODES - 1);
+      const nDepth = sh.nodeDepth;
+      const depthFollow = clamp((sh.speed * dt) / Math.max(4, seg3D), 0.04, 0.75);
+      for (let k = SHARK_NODES - 1; k >= 1; k--) {
+        nDepth[k] += (nDepth[k - 1] - nDepth[k]) * depthFollow;
+      }
+      nDepth[0] = sh.depth;
+
+      // Follow-the-leader 3D spine projected to 2D: each segment shrinks with perspective
+      // depthScale(z) and foreshortens by cos(localPitch) when diving or rising steeply.
       const maxBend = 0.16 * this.turnAgility;
+      const depthToPx = L * 0.68;
       let prevAngle = sh.heading + Math.PI;
       for (let k = 1; k < SHARK_NODES; k++) {
         const px = nodes[(k - 1) * 2];
         const py = nodes[(k - 1) * 2 + 1];
+        const dzPx = (nDepth[k] - nDepth[k - 1]) * depthToPx;
+        const slopeFrac = Math.min(0.68, (dzPx / (seg3D || 1)) ** 2);
+        const cosLocalPitch = Math.sqrt(Math.max(0.32, 1 - slopeFrac));
+        const seg2D = seg3D * cosLocalPitch * depthScale(0.5 * (nDepth[k - 1] + nDepth[k]));
         let angle = Math.atan2(nodes[k * 2 + 1] - py, nodes[k * 2] - px);
         angle = prevAngle + clamp(angleDiff(prevAngle, angle), -maxBend, maxBend);
-        nodes[k * 2] = px + Math.cos(angle) * seg;
-        nodes[k * 2 + 1] = py + Math.sin(angle) * seg;
+        nodes[k * 2] = px + Math.cos(angle) * seg2D;
+        nodes[k * 2 + 1] = py + Math.sin(angle) * seg2D;
         prevAngle = angle;
       }
 

@@ -13,6 +13,7 @@ const en = {
   renderMode: 'Render mode', physics: 'Water physics', poetic: 'Poetic ripples',
   renderModeHint: 'Water physics: 2D shallow-water PDE with wave interference and caustics. Poetic ripples: non-physical ease-out echo rings, drifting glints, and calm ink-wash restraint with even lower overhead.',
   interactive: 'Pointer & water interaction', interactiveHint: 'Hover softly to draw curious whales, swipe fast to startle them, drag to trace ripples, click water to drop lures, or tap a whale to make it dive.',
+  seascape: 'Wind swells & seabed reef', seascapeHint: 'Adds ambient wind-driven ocean swells, perspective coral reef & kelp below, sunlit caustics, and depth-offset whale shadows on the ocean floor.',
   count: 'Whale count', speed: 'Swimming speed', bodySwing: 'Body swing amplitude', turnAgility: 'Turning agility', tailFrequency: 'Tail-beat frequency', size: 'Whale size', opacity: 'Opacity',
   species: 'Whale species', humpback: 'Humpback', orca: 'Orca',
   eyeColor: 'Eye background', primary: 'Follow main color', black: 'Black', white: 'White',
@@ -36,6 +37,7 @@ const zh: typeof en = {
   renderMode: '渲染模式', physics: '物理水波', poetic: '诗意涟漪',
   renderModeHint: '物理水波：2D 浅水波方程模拟真实扩散、干涉与鲸背焦散。诗意涟漪：非物理的写意同心圆纹、微光散落与从容留白，开销更低。',
   interactive: '鼠标与水面互动', interactiveHint: '轻移吸引鲸鱼好奇绕游上浮，快速划过触发惊扰甩尾，拖拽划开水纹，点水面投石生澜，轻拍鲸背使其下潜。',
+  seascape: '海浪与海底礁石', seascapeHint: '无交互时也保持风驱海浪轻涌、透视海底珊瑚礁与海草摇曳、水面焦散光斑及鲸鱼海底投影。',
   count: '鲸鱼数量', speed: '游动速度', bodySwing: '身体摆动幅度', turnAgility: '转弯灵活度', tailFrequency: '摆尾频率', size: '鲸鱼大小', opacity: '透明度',
   species: '鲸鱼种类', humpback: '座头鲸', orca: '虎鲸',
   eyeColor: '眼睛底色', primary: '跟随主色', black: '黑色', white: '白色',
@@ -206,7 +208,7 @@ export function apply(ctx: Context) {
       <div className="w-text"><span>{label}</span>{desc && <p className="w-desc">{desc}</p>}</div>
       <div className="w-controls">{control}</div>
     </div>
-    const toggle = (key: 'enabled' | 'interactive' | 'glass' | 'colorfulShimmer', desc?: string, disabled = false) =>
+    const toggle = (key: 'enabled' | 'interactive' | 'seascape' | 'glass' | 'colorfulShimmer', desc?: string, disabled = false) =>
       row(t(key), <Switch label={t(key)} disabled={disabled} checked={value[key]} onChange={on => save({ ...value, [key]: on })}/>, desc)
     const choice = <K extends 'species' | 'glyphMode' | 'fontSource' | 'eyeColor' | 'renderMode'>(key: K, options: readonly (typeof defaults)[K][], label: keyof typeof en = key, desc?: string, disabled = false) =>
       row(t(label), <div role="group" aria-label={t(label)} className={`w-controls${disabled ? ' w-disabled' : ''}`}>
@@ -225,6 +227,7 @@ export function apply(ctx: Context) {
       <div className="w-card">
         {toggle('enabled', t('enabledHint'))}
         {choice('renderMode', ['physics', 'poetic'], 'renderMode', t('renderModeHint'), !value.enabled)}
+        {toggle('seascape', t('seascapeHint'), !value.enabled)}
         {toggle('interactive', t('interactiveHint'), !value.enabled)}
         {glassGroup('glass')}
       </div>

@@ -136,7 +136,6 @@ export class GlyphAtlas {
       const px = this.px;
       const sx = (slot % this.cols) * px;
       const sy = ((slot / this.cols) | 0) * px;
-      g.clearRect(sx, sy, px, px);
       g.font = this.font;
       g.textAlign = "center";
       g.textBaseline = "alphabetic";

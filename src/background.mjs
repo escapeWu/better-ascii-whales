@@ -65,7 +65,7 @@ export function createCanvasController() {
     canvas.style.fontWeight = fontWeight
 
     const nextPopulation = `${settings.species}/${settings.count}/${settings.size}/${settings.gridScale}/${settings.fishCount}/${settings.glyphMode}/${fontFamily}`
-    const nextAppearance = `${settings.bodySwing}/${settings.turnAgility}/${settings.tailFrequency}/${settings.speed}/${dark}/${settings.gridOpacity}/${settings.wake}/${settings.color}/${settings.colorfulShimmer}/${settings.eyeColor}/${settings.interactive}/${settings.renderMode}`
+    const nextAppearance = `${settings.bodySwing}/${settings.turnAgility}/${settings.tailFrequency}/${settings.speed}/${dark}/${settings.gridOpacity}/${settings.wake}/${settings.color}/${settings.colorfulShimmer}/${settings.eyeColor}/${settings.interactive}/${settings.renderMode}/${settings.seascape}`
 
     if (engine && (activeCanvas !== canvas || nextPopulation !== population)) {
       engine.destroy()
@@ -79,7 +79,7 @@ export function createCanvasController() {
       engine = new OceanEngine(
         canvas, whales, settings.speed, dark, settings.gridScale, settings.gridOpacity,
         settings.fishCount, settings.wake, settings.color, settings.glyphMode,
-        settings.colorfulShimmer, settings.eyeColor, settings.bodySwing, settings.turnAgility, settings.tailFrequency, settings.interactive, settings.renderMode,
+        settings.colorfulShimmer, settings.eyeColor, settings.bodySwing, settings.turnAgility, settings.tailFrequency, settings.interactive, settings.renderMode, settings.seascape,
       )
       activeCanvas = canvas
       population = nextPopulation
@@ -87,7 +87,7 @@ export function createCanvasController() {
     } else if (appearance !== nextAppearance) {
       engine.setAppearance(
         settings.speed, dark, settings.gridOpacity, settings.wake, settings.color,
-        settings.colorfulShimmer, settings.eyeColor, settings.bodySwing, settings.turnAgility, settings.tailFrequency, settings.interactive, settings.renderMode,
+        settings.colorfulShimmer, settings.eyeColor, settings.bodySwing, settings.turnAgility, settings.tailFrequency, settings.interactive, settings.renderMode, settings.seascape,
       )
       appearance = nextAppearance
     }

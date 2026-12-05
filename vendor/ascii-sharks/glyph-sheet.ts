@@ -96,7 +96,6 @@ export class GlyphSheet {
       const slot = this.nextSlot++;
       const sx = (slot % this.cols) * this.tileW;
       const sy = ((slot / this.cols) | 0) * this.tileH;
-      g.clearRect(sx, sy, this.tileW, this.tileH);
       g.font = this.fontCss;
       g.textAlign = "center";
       g.textBaseline = this.useBaselineMeasure ? "alphabetic" : "middle";
