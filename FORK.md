@@ -1,8 +1,9 @@
 # Fork 说明（dsh-ascii-whales）
 
-- **上游仓库**：`https://github.com/Chael-Chael/dsh-ascii-whales.git`
+- **上游仓库**：`https://github.com/Chael-Chael/dsh-ascii-whales.git`（remote `upstream`）
+- **Fork 仓库**：`https://github.com/escapeWu/better-ascii-whales.git`（remote `origin`）
 - **上游基准 commit**：`df873d4`（tag `v0.1.7`）
-- **开发分支**：`feat/perf-and-hero-only`（保留上游完整提交历史、许可与 `THIRD_PARTY_NOTICES.md`）
+- **开发分支**：`feat/perf-and-hero-only`（同步快进至 `main`，保留上游完整提交历史、许可与 `THIRD_PARTY_NOTICES.md`）
 - **运行基线**：DSH `^0.2.3-alpha.3`，Node `>=22`
 
 ## 本地改造内容

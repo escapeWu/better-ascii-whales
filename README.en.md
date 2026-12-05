@@ -1,111 +1,71 @@
-# ASCII Whales · DeepSeek Harness
+# Better ASCII Whales · DeepSeek Harness
 
-Let whales drift through the quiet, and thoughts rise to the surface.
+> An optimized, interactive 3D fork of [Chael-Chael/dsh-ascii-whales](https://github.com/Chael-Chael/dsh-ascii-whales) (based on `v0.1.7` / `df873d4`), targeting DeepSeek Harness `^0.2.3-alpha.3`.
 
-A blue ocean unfolds behind each empty chat. Schools of tiny fish scatter between characters; wakes fade slowly, and a pane of frosted glass holds the words you have yet to write.
+Let whales drift through the quiet, and thoughts rise to the surface — lighter, deeper, alive with wind swells, coral reefs, and 3D diving whales, rendered strictly on the blank home screen.
 
-[中文](README.md) · [npm](https://www.npmjs.com/package/dsh-ascii-whales) · [Releases](https://github.com/Chael-Chael/dsh-ascii-whales/releases)
+[中文](README.md) · [Fork Notes](FORK.md) · [Upstream](https://github.com/Chael-Chael/dsh-ascii-whales)
 
-![Light mode](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/light.gif)
+## What's Better vs. Upstream
 
-## Install
+### 1. Hero-Only Rendering & Zero-Cost Session Teardown
+- Uses the official DSH `conversation.hero.frame` HOC slot and `useTheme`, removing the global `document.body` `MutationObserver`.
+- Mounts the `<canvas>` and frosted composer glass only on the blank home screen; as soon as you enter an Agent loop session or existing conversation, the canvas unmounts, rAF stops, listeners detach, and offscreen textures are cleared to release GPU memory.
 
-Add **`dsh-ascii-whales`** through DeepSeek Harness's plugin manager, then restart that instance. For a Web profile:
+### 2. ~4× Faster Rendering with Zero Per-Frame `fillText`
+- **Single Packed Glyph Atlas (`GlyphSheet` / `GlyphAtlas`)**: ASCII, Hanzi, and Kanji modes all blit glyphs from a single offscreen sprite-sheet canvas via `drawImage` (`0` `fillText` calls/frame; Kanji offscreen canvases reduced from up to thousands to `1`).
+- **Zero-Copy CSS Grid & 30 FPS Pacing**: Replaces per-frame full-screen Retina grid blits with CSS `background-image`, paces redraws to 30 FPS, and caches `getBoundingClientRect()` to eliminate `pointermove` layout reflows.
+- **Accelerated Rasterizer**: Precomputed spine segment AABBs, per-row capsule spans, spatial-coherence segment hints, color/width LUTs, and deep-interior fast paths reduce 1440×900@2x JS frame time from ~15.1 ms to **~3.5–4.3 ms**.
+
+### 3. Dual Render Modes (`Water physics` / `Poetic ripples`)
+Live-switchable in **Settings → ASCII Whales → Display → Render mode** without resetting whale positions:
+- **Water physics (`physics`)**: Decoupled 2D shallow-water PDE heightfield (~16 px physical cells, 9-point isotropic Laplacian, absorbing borders, active bounding box, automatic zero-cost sleep) with realistic wave interference, Kelvin V-wakes, and caustic highlights on submerged whales.
+- **Poetic ripples (`poetic`)**: Non-physical ink-wash mode using fixed-capacity preallocated ease-out echo ring and drifting glint pools for serene minimalism and even lower draw cost.
+
+### 4. Top-Down Pointer × Whale Interaction
+- **Gentle hover**: Curious whales glide into a comfortable tangential orbit and gently surface toward the pointer.
+- **Fast swipe**: Startles nearby whales into a smooth lateral bank, burst speed, and fluke ripple.
+- **Click open water**: Drops a stone ripple and a temporary acoustic lure that nearby whales swim over to investigate.
+- **Tap a whale's back**: Sends the whale diving smoothly into the deep while rings expand above it.
+- **Click & drag**: Traces continuous wakes and softly entrains nearby fish and whale heading.
+- **UI-safe**: Ignores pointer events over inputs, buttons, menus, and `[data-composer-card]`.
+
+### 5. Ambient Wind Swells, Perspective Coral Reef & True 3D Whale Depth
+- **Wind-driven swells & seabed reef (`seascape` toggle)**: Even without interaction, multi-harmonic directional wind swells drift across the surface using a 1024-entry sine LUT, while peripheral terraced coral reefs, swaying sea fans/kelp, and deep sand contours frame an uncluttered central composer band with traveling sunlit caustics.
+- **3D diving kinematics & cast shadows**: Whales swim with continuous depth `z`, vertical velocity `vz`, pitch angle, autonomous diving/surfacing cycles, and per-node `nodeDepth[20]` propagation — heads dive and shrink via perspective `depthScale(z)` and `cos(pitch)` ahead of trailing flukes, with per-cell 3D Z-buffering, water-column light attenuation, and height-offset seabed cast shadows.
+
+## Installation
+
+### Option 1: Clone, build, and install locally (recommended)
 
 ```sh
-dsh plugin --profile web add dsh-ascii-whales
+git clone https://github.com/escapeWu/better-ascii-whales.git
+cd better-ascii-whales
+npm install --legacy-peer-deps
+npm run build
 ```
 
-Open **Settings → ASCII Whales**. Use Desktop's own plugin manager for Desktop installations.
+Then install the local directory via DeepSeek Harness's Plugin Manager (or `dsh plugin`), and configure preferences under **Settings → ASCII Whales**.
 
-## Your ocean
-
-The animation fills the chat area behind the title and composer and follows the native light/dark theme. **Show whales in chat** is on by default, keeping the ocean behind conversation messages. Turn it off in **Settings → ASCII Whales** to restore the empty-chat-only behavior. Glass is neutral white or charcoal, with no blue tint; colors passing behind it are naturally blurred.
-
-With **Frosted-glass chat background** enabled, chat adds a translucent base, three gradients and backdrop blur between the ocean and messages, with light/dark variants. This non-interactive decoration never blurs text, code or controls and keeps filters away from fixed-menu ancestors. Background and composer glass have separate switches, each with its own blur and opacity right below it; browsers without backdrop blur get a more opaque fallback. **Show ocean** remains the master switch. The chat preference is saved locally and **Restore defaults** resets it to on.
-
-Your chosen color anchors the whale body's midtones, with deeper shadows and brighter highlights that preserve per-cell lighting and body volume. Both themes use the same body palette, carrying your shade of blue from daylight into night.
-
-Choose **Settings → ASCII Whales → Character style → Hanzi** for Chinese characters: 吻 at the snout, 目 at the eyes, 背 along the back, 鳍 on fins and 尾 on tail flukes. Water and ocean characters fill the body; fish become 鱼, 鲤, 鲭 and 鲱. These labels follow the bending body. Hanzi use wider cells, adjustable with cell size.
-
-The plugin embeds **Geist Mono 600** for ASCII, matching the upstream demo, and **Source Han Serif** for Hanzi. These animation fonts load offline. Choose **Font → Local custom** to enter separate installed English and Chinese font names.
-
-Click **Scan local fonts**, allow browser access, then choose from the dropdown menus. You can also type a font name directly.
-
-![Kanji · light](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/kanji-light.gif)
-![Kanji · dark](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/kanji-dark.gif)
-
-![Switch between Humpback and Orca](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/species.gif)
-
-![Hanzi · light](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/hanzi-light.gif)
-![Hanzi · dark](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/hanzi-dark.gif)
-
-![Dark mode](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/dark.gif)
-
-Humpbacks retain long flippers and broad flukes. Orcas have a broader rounded head, short rounded flippers, and white eye and flank patches. Both retain your selected body color; the orca patches stay off-white and are independent of the eye-background setting.
-
-| Setting | Default | Range |
-| --- | --- | --- |
-| Show whales | On | Entire scene and its glass |
-| Show whales in chat | On | Keep the ocean behind messages; off restores empty-chat-only behavior |
-| Whale species | Humpback | Humpback / Orca; saved and available in all three character styles |
-| Character style | ASCII | ASCII / Hanzi / Kanji; applied immediately and saved |
-| Font | Bundled default | Bundled default / Local custom; separate saved English and Chinese names |
-| Eye background | Follow main color | Controls the eye cell background, with contrasting text. Defaults to body shading; choose black or white. Kanji defaults to transparent and adds an eye tile only for black/white |
-| Colorful shimmer | Off | ASCII / Hanzi: selected-color shades by default; enable the original seven-color glyph accents. Body color is unchanged. Not applicable to Kanji |
-| Whale color | `#4d6bfe` | Visual swatches and system color picker; fish and wakes follow |
-| Whales | 3 | 1–20 |
-| Size | 1.2× | 0.1–10× |
-| Speed | 0.65× | 0.1–10× |
-| Body swing amplitude | 0.8× | 0–3×; zero removes body waves, while the spine still follows turns |
-| Turning agility | 0.7× | 0.1–3×; higher values allow tighter turns |
-| Tail-beat frequency | 0.8× | 0.1–5×; independent of swimming speed |
-| Scene opacity | 1 | 0–1; 1 is fully opaque |
-| Cell size | 1× | 0.1–10× |
-| Background grid opacity | 0.05 | 0–1 |
-| Small fish | 170 | 0–1000 |
-| Wake intensity | 1 | 0–10 |
-| Frosted-glass chat background | On | Mist between the ocean and messages |
-| Background blur | 19 px | 0–64 px |
-| Background opacity | 0.45 | 0–1 |
-| Frosted-glass composer | On | Glass behind the composer |
-| Composer blur | 14 px | 0–64 px |
-| Composer opacity | 0.45 | 0–1 |
-
-Size, cell size, speed and wake step by **0.05** below 1 and **0.1** from 1 upward: `0.95 ↔ 1 ↔ 1.1`. You can also type values directly.
-
-Set grid opacity, fish count or wake to zero to hide it. The default whales have relative sizes of 100%, 70% and 84%; the size control scales them together. Small fish are dashes in ASCII mode and fish characters in Hanzi mode; their dimensions follow the character grid.
-
-Settings use official DSH controls. **Restore defaults** uses the theme-aware primary button and brings back the original blue ocean. Preferences are saved in this browser. The animation follows reduced-motion preferences and pauses in background tabs.
-
-![Settings and colors](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/settings.gif)
-
-![Bundled fonts and local font dropdowns](https://raw.githubusercontent.com/Chael-Chael/dsh-ascii-whales/main/docs/media/fonts.gif)
-
-## Source and development
-
-This adapts **[stackedlol/ascii-sharks](https://github.com/stackedlol/ascii-sharks)**, retaining its simulation, flexible spines, ASCII rasterizer and lighting. The whale shape, DSH integration, palettes and controls are adaptations. See [source attribution](THIRD_PARTY_NOTICES.md) for the pinned commit and credits.
-
-The **Kanji** style adapts **[ascii-kanji-sharks · 漢字の海](https://github.com/michikusa404/ascii-kanji-sharks)** by **[michikusa404](https://github.com/michikusa404)** (MIT License, Copyright © 2026 michikusa404). Its ink-measured Kanji shading and text effects come from that project; movement and schooling use stackedlol/ascii-sharks. Our adaptations replace the shark silhouette with whales and add DSH integration, a transparent background, adjustable settings and offline fonts. The full license is preserved in [vendor/ascii-kanji-sharks/LICENSE](vendor/ascii-kanji-sharks/LICENSE).
-
-Thank you to **michikusa404** for turning Kanji into an ocean, and to **stackedlol** for the character-based schools and animation. Their publicly shared source made it possible to bring this sea into DeepSeek Harness.
-
-Thanks to [@yuxbao](https://github.com/yuxbao) for contributing [whales in chat and the background mist](https://github.com/Chael-Chael/dsh-ascii-whales/pull/1), letting the ocean keep swimming behind conversations.
+### Option 2: Install directly from GitHub
 
 ```sh
-npm ci --legacy-peer-deps
+dsh plugin --profile web add github:escapeWu/better-ascii-whales
+```
+
+Replace `web` with your target Web profile (`prepare` automatically builds `lib/` on install).
+
+## Development & Verification
+
+```sh
+npm install --legacy-peer-deps
 npm run check
-npm pack
 ```
 
-Animation and fonts are bundled for offline loading. See [development and recording](docs/development.md) and [test results](docs/validation.md).
+Runs `tsc --noEmit`, the full `node:test` suite (`tests/*.test.mjs`), and the `esbuild` production bundle.
 
-## Kanji
+## Attribution & License
 
-Choose **Character style → Kanji** for the MIT-licensed [ascii-kanji-sharks](https://github.com/michikusa404/ascii-kanji-sharks) simulation, adapted to whales: schools, ink-measured shading and feeding text effects. Existing population, size, speed, color, grid, wake and font controls apply. Cells have a 4 px minimum (lower settings stop shrinking at this limit). Kanji uses the Chinese font field; the English font field applies only to ASCII. Fonts are bundled for offline use; both whale styles remain available.
-
-All three styles support visibility, count, size, speed, opacity, cell size, grid opacity, small fish count, wake intensity, color, fonts and the glass toggle/blur/opacity. Color affects bodies, fish and wakes; eye backgrounds follow body shading by default, with optional black or white. Kanji glints and sound effects retain theme accents. The first three whales use relative sizes of 100%, 70% and 84%.
-
-Kanji shares the stackedlol/ascii-sharks simulation, pursuit, turning and body wave with ASCII / Hanzi, retaining the whale silhouette with Kanji shading and text effects.
-
-Character cells use comparable areas across styles: ASCII retains narrow cells, while Hanzi and Kanji share square cells. Cell sizes are fixed in CSS pixels, independent of window width: at 1×, ASCII uses 8×12 px and Hanzi/Kanji use 10×10 px. The same multiplier gives similar grain density; full-width cells retain a 4 px minimum.
+- Forked from **[Chael-Chael/dsh-ascii-whales](https://github.com/Chael-Chael/dsh-ascii-whales)** (MIT License, Copyright © 2026 Chael-Chael). Full upstream commit history and [LICENSE](LICENSE) are preserved.
+- Core boids/spine simulation adapts **[stackedlol/ascii-sharks](https://github.com/stackedlol/ascii-sharks)**; **Kanji** mode adapts **[michikusa404/ascii-kanji-sharks](https://github.com/michikusa404/ascii-kanji-sharks)** (MIT License, [vendor/ascii-kanji-sharks/LICENSE](vendor/ascii-kanji-sharks/LICENSE)).
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [assets/fonts/README.md](assets/fonts/README.md) for bundled font and third-party notices.
