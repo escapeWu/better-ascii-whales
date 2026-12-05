@@ -3,18 +3,17 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { Button, Input, Switch, Menu, IconChevronDownOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
-import { useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { defaults, normalize, ranges, readSettings, storageKey, fractionalSteps, inputStep, glassKeys } from './settings.mjs'
-import { mountBackgrounds } from './background.mjs'
+import { createCanvasController, heroStyles } from './background.mjs'
 
 const en = {
   title: 'ASCII Whales', description: 'Let whales drift through the quiet, and thoughts rise to the surface.',
-  enabled: 'Show ocean', count: 'Whale count', speed: 'Swimming speed', bodySwing: 'Body swing amplitude', turnAgility: 'Turning agility', tailFrequency: 'Tail-beat frequency', size: 'Whale size', opacity: 'Opacity',
+  enabled: 'Show ocean', enabledHint: 'Renders on the blank start screen only; stops drawing and releases canvas resources once you enter a session.',
+  count: 'Whale count', speed: 'Swimming speed', bodySwing: 'Body swing amplitude', turnAgility: 'Turning agility', tailFrequency: 'Tail-beat frequency', size: 'Whale size', opacity: 'Opacity',
   species: 'Whale species', humpback: 'Humpback', orca: 'Orca',
   eyeColor: 'Eye background', primary: 'Follow main color', black: 'Black', white: 'White',
   colorfulShimmer: 'Colorful shimmer', shimmerHint: 'ASCII / Hanzi only. Off: shades of your selected color. On: original seven-color accents.',
-  showInChat: 'Show whales in chat', chatHint: 'Keep the ocean behind conversation messages. Background frosted glass adds a layered mist behind text; adjust its blur and opacity for readability.',
-  chatGlass: 'Frosted-glass chat background', chatBlur: 'Background blur (px)', chatGlassOpacity: 'Background opacity',
   glass: 'Frosted-glass composer', blur: 'Composer blur (px)',
   gridScale: 'Cell size (×)', gridOpacity: 'Grid opacity', glassOpacity: 'Composer opacity',
   fishCount: 'Small fish count', wake: 'Wake intensity', color: 'Ocean color',
@@ -24,18 +23,17 @@ const en = {
   scanFonts: 'Scan local fonts', scanning: 'Scanning…', chooseAscii: 'Choose English font', chooseHanzi: 'Choose Chinese font',
   fontUnsupported: 'This browser cannot list local fonts. You can still type an installed font name.', fontDenied: 'Font access was not granted. Allow it in browser permissions or enter a name manually.', fontScanFailed: 'Could not scan fonts. Try again or enter a name manually.', fontScanDone: 'Font families found:',
   blue: 'DeepSeek blue', cyan: 'Cyan', purple: 'Violet', pink: 'Rose', orange: 'Amber', green: 'Mint',
-  note: 'Let the sea take shape in letters or Hanzi: 目 for eyes, 鳍 for fins, 尾 for tails. Choose a color for whales, fish and wakes. Set grid, fish or wake to 0 to hide them. Saved in this browser; reduced motion is respected.',
+  note: 'Let the sea take shape in letters or Hanzi: 目 for eyes, 鳍 for fins, 尾 for tails. Choose a color for whales, fish and wakes. Set grid, fish or wake to 0 to hide them. Renders only on the home screen; saved in this browser; reduced motion is respected.',
   reset: 'Restore defaults', error: 'Could not save preferences. Changes apply until this page closes.',
   sectionDisplay: 'Display', sectionWhales: 'Whales', sectionLook: 'Look', sectionFont: 'Font',
 }
 const zh: typeof en = {
   title: 'ASCII 鲸鱼', description: '让鲸群游过留白，让思绪慢慢浮出水面。',
-  enabled: '显示海洋', count: '鲸鱼数量', speed: '游动速度', bodySwing: '身体摆动幅度', turnAgility: '转弯灵活度', tailFrequency: '摆尾频率', size: '鲸鱼大小', opacity: '透明度',
+  enabled: '显示海洋', enabledHint: '仅在空白首屏显示动画；进入对话会话后自动停止绘制并释放画布资源。',
+  count: '鲸鱼数量', speed: '游动速度', bodySwing: '身体摆动幅度', turnAgility: '转弯灵活度', tailFrequency: '摆尾频率', size: '鲸鱼大小', opacity: '透明度',
   species: '鲸鱼种类', humpback: '座头鲸', orca: '虎鲸',
   eyeColor: '眼睛底色', primary: '跟随主色', black: '黑色', white: '白色',
   colorfulShimmer: '彩色闪烁', shimmerHint: '适用于 ASCII / 汉字。关闭时使用主色深浅，开启后使用原版七色点缀。',
-  showInChat: '聊天中显示鲸鱼', chatHint: '让海洋持续显示在对话消息后方。开启背景毛玻璃可在文字后方增加多层雾面，调节背景模糊与不透明度可改善可读性。',
-  chatGlass: '背景毛玻璃', chatBlur: '背景模糊（px）', chatGlassOpacity: '背景不透明度',
   glass: '输入框毛玻璃', blur: '输入框模糊（px）',
   gridScale: '字符栅格（倍）', gridOpacity: '底纹网格透明度', glassOpacity: '输入框不透明度',
   fishCount: '小鱼数量', wake: '尾迹强度', color: '海洋颜色',
@@ -45,7 +43,7 @@ const zh: typeof en = {
   scanFonts: '扫描本机字体', scanning: '扫描中…', chooseAscii: '选择英文字体', chooseHanzi: '选择中文字体',
   fontUnsupported: '当前浏览器不支持列出本机字体，仍可手动输入已安装的字体名称。', fontDenied: '未获得字体访问权限，可在浏览器权限设置中允许，或手动输入字体名称。', fontScanFailed: '扫描失败，请重试或手动输入字体名称。', fontScanDone: '已找到字体家族：',
   blue: 'DeepSeek 蓝', cyan: '海水青', purple: '鸢尾紫', pink: '玫瑰粉', orange: '琥珀橙', green: '薄荷绿',
-  note: '让字成海：目落在眼，鳍舒展，尾随波。为鲸群、游鱼和尾迹选一种颜色；网格、小鱼、尾迹设为 0 可隐藏。偏好保存在当前浏览器，并遵循系统减少动态效果设置。',
+  note: '让字成海：目落在眼，鳍舒展，尾随波。为鲸群、游鱼和尾迹选一种颜色；网格、小鱼、尾迹设为 0 可隐藏。仅在空白首屏渲染，进入会话后自动停止；偏好保存在当前浏览器，并遵循系统减少动态效果设置。',
   reset: '恢复默认', error: '偏好保存失败，本次更改仅在当前页面有效。',
   sectionDisplay: '显示', sectionWhales: '鲸群', sectionLook: '外观', sectionFont: '字体',
 }
@@ -79,19 +77,91 @@ const settingsCss = `
   .dsh-whales-settings .w-controls{justify-content:flex-start}
   .dsh-whales-settings .w-foot{flex-direction:column}
 }`
+
+interface HeroFrameProps {
+  hero: boolean
+  useTheme: <T>(selector: (snapshot: { active: { colorScheme: 'light' | 'dark' } }) => T) => T
+  children?: ReactNode
+}
+
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap { 'ascii-whales': keyof typeof en }
+  interface SlotMap {
+    'conversation.hero.frame': {
+      kind: 'list'
+      scope: 'root'
+      owner: HeroFrameProps
+    }
+  }
 }
 declare global { interface Window { queryLocalFonts?: () => Promise<{ family: string }[]> } }
 export const inject = ['slots', 'locale']
 export function apply(ctx: Context) {
   let settings = { ...defaults }
   try { settings = readSettings(window.localStorage) } catch { /* Storage may be disabled by the browser. */ }
-  const backgrounds = mountBackgrounds(() => settings)
-  ctx.effect(() => () => backgrounds.dispose())
+  const listeners = new Set<() => void>()
+  const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
+  const getSettings = () => settings
+  const publishSettings = (next: typeof defaults) => {
+    settings = next
+    for (const fn of listeners) fn()
+  }
+
+  ctx.effect(() => {
+    const style = document.createElement('style')
+    style.textContent = heroStyles
+    document.head.append(style)
+    return () => style.remove()
+  })
   ctx.effect(() => ctx.locale.register('ascii-whales', { en, zh }))
   const t = ctx.locale.bind('ascii-whales')
   let localFonts: string[] = []
+
+  function HeroWhalesFrame({ hero, useTheme, children }: HeroFrameProps) {
+    const current = useSyncExternalStore(subscribe, getSettings, getSettings)
+    const dark = useTheme(snapshot => snapshot.active.colorScheme === 'dark')
+    const active = hero && current.enabled
+    const controllerRef = useRef<ReturnType<typeof createCanvasController> | null>(null)
+    const canvasElRef = useRef<HTMLCanvasElement | null>(null)
+    if (!controllerRef.current) controllerRef.current = createCanvasController()
+
+    const canvasRef = useCallback((el: HTMLCanvasElement | null) => {
+      canvasElRef.current = el
+      if (!el) controllerRef.current?.dispose()
+    }, [])
+
+    useEffect(() => {
+      const controller = controllerRef.current!
+      if (!active || !canvasElRef.current) {
+        controller.dispose()
+        return
+      }
+      controller.sync(canvasElRef.current, current, dark)
+    }, [active, current, dark])
+
+    useEffect(() => () => controllerRef.current?.dispose(), [])
+
+    const glassActive = active && current.glass
+    const wrapperStyle = glassActive
+      ? ({
+          '--whales-blur': `${current.blur}px`,
+          '--whales-glass-opacity': String(current.glassOpacity),
+        } as CSSProperties)
+      : undefined
+
+    return (
+      <div
+        className="dsh-whales-scene"
+        style={wrapperStyle}
+        data-whales-glass={glassActive ? '' : undefined}
+        data-whales-dark={dark ? '' : undefined}
+      >
+        {active && <canvas ref={canvasRef} className="dsh-whales-canvas" aria-hidden="true" />}
+        {children}
+      </div>
+    )
+  }
+
   function Settings() {
     const [value, setValue] = useState(settings)
     const [error, setError] = useState(false)
@@ -111,8 +181,10 @@ export function apply(ctx: Context) {
       finally { setScanning(false) }
     }
     function save(next: typeof defaults) {
-      settings = normalize(next); setValue(settings); backgrounds.update()
-      try { localStorage.setItem(storageKey, JSON.stringify(settings)); setError(false) }
+      const normalized = normalize(next)
+      setValue(normalized)
+      publishSettings(normalized)
+      try { localStorage.setItem(storageKey, JSON.stringify(normalized)); setError(false) }
       catch { setError(true) }
     }
     const numberField = (key: keyof typeof ranges, disabled = false) => <label key={key} className={`w-row w-num${disabled ? ' w-disabled' : ''}`}>
@@ -128,15 +200,15 @@ export function apply(ctx: Context) {
       <div className="w-text"><span>{label}</span>{desc && <p className="w-desc">{desc}</p>}</div>
       <div className="w-controls">{control}</div>
     </div>
-    const toggle = (key: 'enabled' | 'showInChat' | 'chatGlass' | 'glass' | 'colorfulShimmer', desc?: string, disabled = false) =>
+    const toggle = (key: 'enabled' | 'glass' | 'colorfulShimmer', desc?: string, disabled = false) =>
       row(t(key), <Switch label={t(key)} disabled={disabled} checked={value[key]} onChange={on => save({ ...value, [key]: on })}/>, desc)
     const choice = <K extends 'species' | 'glyphMode' | 'fontSource' | 'eyeColor'>(key: K, options: readonly (typeof defaults)[K][], label = key) =>
       row(t(label), <div role="group" aria-label={t(label)} className="w-controls">
         {options.map(option => <Button key={option} aria-pressed={value[key] === option} variant={value[key] === option ? 'primary' : undefined} onClick={() => save({ ...value, [key]: option })}>{t(option as keyof typeof en)}</Button>)}
       </div>)
     const glassGroup = (key: keyof typeof glassKeys) => <div key={key}>
-      {toggle(key)}
-      <div className="w-sub">{numbers(glassKeys[key] as (keyof typeof ranges)[], !value[key])}</div>
+      {toggle(key, undefined, !value.enabled)}
+      <div className="w-sub">{numbers(glassKeys[key] as (keyof typeof ranges)[], !value.enabled || !value[key])}</div>
     </div>
     const swatches = [['blue', '#4d6bfe'], ['cyan', '#06b6d4'], ['purple', '#a855f7'], ['pink', '#ec4899'], ['orange', '#f59e0b'], ['green', '#10b981']] as const
     return <div className="dsh-whales-settings">
@@ -145,9 +217,7 @@ export function apply(ctx: Context) {
 
       <div className="w-section">{t('sectionDisplay')}</div>
       <div className="w-card">
-        {toggle('enabled')}
-        {toggle('showInChat', t('chatHint'), !value.enabled)}
-        {glassGroup('chatGlass')}
+        {toggle('enabled', t('enabledHint'))}
         {glassGroup('glass')}
       </div>
 
@@ -194,6 +264,12 @@ export function apply(ctx: Context) {
       <div className="w-foot"><p>{t('note')}</p><Button variant="primary" onClick={() => save({ ...defaults })}>{t('reset')}</Button></div>
     </div>
   }
+
+  ctx.slots.inject('conversation.hero.frame', () => ctx.slots.register({
+    name: 'conversation.hero.frame',
+    id: 'ascii-whales',
+  }, HeroWhalesFrame))
+
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'ascii-whales', order: 57, locale: 'ascii-whales',
     label: () => t('title'),

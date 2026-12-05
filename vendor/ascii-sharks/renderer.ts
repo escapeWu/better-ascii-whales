@@ -7,10 +7,11 @@
  *      shaded by the light, dense glyphs, and shimmering accent colours
  */
 import { cellSize } from "./cells";
+import { GlyphSheet } from "./glyph-sheet";
 import { clamp, hash3, smoothstep } from "./math";
 import { SHARK_NODES, type Shark, type SharkKind, type World } from "./world";
 
-import { humpback, orca, orcaPatch, orcaFlipper, humpbackFlipper, whaleFlukes } from "./whales";
+import { humpback, orca, orcaPatch, orcaFlipper, humpbackFlipper, whaleFlukes, whaleSubsampleMayHit } from "./whales";
 
 const ALPHA_LEVELS = 6;
 const FISH_ALPHAS = [0.28, 0.42, 0.58, 0.74, 0.9];
@@ -275,6 +276,9 @@ export class AsciiRenderer {
   bodySwing = 1;
   private ctx: CanvasRenderingContext2D;
   private bg: HTMLCanvasElement;
+  private sheet: GlyphSheet | null = null;
+  private useAtlas = false;
+  private useCssGrid = false;
   private dpr = 1;
   private width = 0;
   private height = 0;
@@ -284,19 +288,18 @@ export class AsciiRenderer {
   private rows = 0;
   private fontFamily = "ui-monospace, Menlo, monospace";
   private rgb = [77, 107, 254];
+  private bodyColorLUT: string[] = new Array(256);
   private eyeColor = '';
   private accents: string[] = [];
 
-  private dotKind = new Uint8Array(0); // 0 none, 1 blue, 2 green, 3 red, 4 pale
-  private dotPhase = new Float32Array(0);
-  private dotFreq = new Float32Array(0);
   private energy = new Float32Array(0);
   private energyTmp = new Float32Array(0);
   private heat = new Float32Array(0);
-  private bucketOf = new Uint8Array(0);
-  private bucketOrder = new Int32Array(0);
-  private bucketCounts = new Int32Array(DOT_RGB.length * ALPHA_LEVELS + 1);
-  private dotStyles: string[] = [];
+  private hasEnergy = false;
+  private hasHeat = false;
+  private wakeCells: number[] = [];
+  private wakeBuckets: number[][] = Array.from({ length: ALPHA_LEVELS }, () => []);
+  private wakeStyles: string[] = [];
 
   private sharkFlag = new Uint8Array(0);
   private sharkShade = new Float32Array(0);
@@ -304,11 +307,29 @@ export class AsciiRenderer {
   private sharkDepth = new Float32Array(0);
   private sharkKind = new Uint8Array(0);
   private sharkGlyph = new Uint16Array(0);
+  private sharkCells = new Int32Array(0);
+  private sharkCellStamp = new Uint32Array(0);
+  private sharkCellCount = 0;
+  private sharkFrame = 0;
   /** Cells darkened by a shark's shadow on the seabed. */
   private sharkShadow = new Uint8Array(0);
   private spine = new Float32Array(SHARK_NODES * 2);
   private arc = new Float32Array(SHARK_NODES);
   private arcTotal = 1;
+  private segAx = new Float32Array(SHARK_NODES - 1);
+  private segAy = new Float32Array(SHARK_NODES - 1);
+  private segSx = new Float32Array(SHARK_NODES - 1);
+  private segSy = new Float32Array(SHARK_NODES - 1);
+  private segInvLen2 = new Float32Array(SHARK_NODES - 1);
+  private segLen = new Float32Array(SHARK_NODES - 1);
+  private segInvLen = new Float32Array(SHARK_NODES - 1);
+  private segMinX = new Float32Array(SHARK_NODES - 1);
+  private segMaxX = new Float32Array(SHARK_NODES - 1);
+  private segMinY = new Float32Array(SHARK_NODES - 1);
+  private segMaxY = new Float32Array(SHARK_NODES - 1);
+  private rowMinC = new Int32Array(0);
+  private rowMaxC = new Int32Array(0);
+  private hitBestK = 0;
   private shape = SHAPES.classic;
   private sharkId = 0;
   private finTipLeft = 0;
@@ -319,6 +340,8 @@ export class AsciiRenderer {
   private hitS = 0;
   private hitV = 0;
   private hitDist = 0;
+  private hitW = 0;
+  private hitInBody = false;
 
   /** Cells holding a fish this frame (frame stamp); dots skip them. */
   private fishStamp = new Uint32Array(0);
@@ -326,14 +349,38 @@ export class AsciiRenderer {
   /** Fish cells bucketed by brightness, so each bucket is one fillStyle. */
   private fishBuckets: number[][] = FISH_ALPHAS.map(() => []);
   private fishStyles = FISH_ALPHAS.map((a) => `rgba(230,238,255,${a})`);
+  /** Background block buckets for batched fillRect in atlas mode (64 quantized levels + 3 special colors). */
+  private rectBuckets: number[][] = Array.from({ length: 67 }, () => []);
+  private rectBucketStyles: string[] = new Array(67);
+  /** Deferred glyph draw queue for atlas mode pass 2. */
+  private glyphQueueCell: number[] = [];
+  private glyphQueueChar: string[] = [];
+  private glyphQueueColor: string[] = [];
 
   constructor(private canvas: HTMLCanvasElement, private dark = false, private gridScale = 1, private gridOpacity = .05, private wake = 1, private glyphMode: 'ascii' | 'hanzi' = 'ascii') {
     const ctx = canvas.getContext("2d", { alpha: true });
     if (!ctx) throw new Error("2D canvas unavailable");
     this.ctx = ctx;
     this.bg = document.createElement("canvas");
+    this.useCssGrid = typeof (canvas as { style?: unknown }).style === "object" && (canvas as { style?: unknown }).style !== null;
+    this.useAtlas = typeof HTMLCanvasElement !== "undefined" && canvas instanceof HTMLCanvasElement && ctx.canvas === canvas && typeof ctx.drawImage === "function";
+    if (this.useAtlas) {
+      this.sheet = new GlyphSheet(this.glyphMode === 'hanzi' ? 400 : 600, 0.74, this.fontFamily, false);
+    }
 
     this.setTheme(dark);
+  }
+
+  dispose() {
+    this.sheet?.dispose();
+    this.bg.width = 0;
+    this.bg.height = 0;
+    if (this.useCssGrid) {
+      this.canvas.style.backgroundImage = "";
+      this.canvas.style.backgroundSize = "";
+    }
+    this.canvas.width = 0;
+    this.canvas.height = 0;
   }
 
   get cellWidth() {
@@ -345,7 +392,10 @@ export class AsciiRenderer {
   }
 
   setFontFamily(family: string) {
-    if (family) this.fontFamily = family;
+    if (family) {
+      this.fontFamily = family;
+      this.sheet?.setFamily(family);
+    }
   }
 
   setTheme(dark: boolean, gridOpacity = this.gridOpacity, wake = this.wake, color?: string, colorfulShimmer = false, eyeColor: 'primary' | 'black' | 'white' = 'primary') {
@@ -353,22 +403,31 @@ export class AsciiRenderer {
     this.gridOpacity = gridOpacity;
     this.wake = wake;
     if (color) this.rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+    for (let level = 0; level < 256; level++) {
+      const light = clamp((level - 120) / (level < 120 ? 120 : 135), -1, 1);
+      this.bodyColorLUT[level] = `rgb(${Math.round(light < 0 ? this.rgb[0] * (1 + light) : this.rgb[0] + (255 - this.rgb[0]) * light)},${Math.round(light < 0 ? this.rgb[1] * (1 + light) : this.rgb[1] + (255 - this.rgb[1]) * light)},${Math.round(light < 0 ? this.rgb[2] * (1 + light) : this.rgb[2] + (255 - this.rgb[2]) * light)})`;
+    }
+    for (let b = 0; b < 64; b++) {
+      this.rectBucketStyles[b] = this.bodyColorLUT[Math.min(255, b * 4 + 2)];
+    }
+    this.rectBucketStyles[64] = '#f5f5f0';
+    this.rectBucketStyles[65] = '#000000';
+    this.rectBucketStyles[66] = '#ffffff';
     this.eyeColor = eyeColor === 'primary' ? '' : eyeColor === 'black' ? '#000000' : '#ffffff';
     const fish = this.rgb.map(c => Math.round(dark ? c * .6 + 102 : c * .7));
     this.fishStyles = FISH_ALPHAS.map(a => `rgba(${fish.join(',')},${a})`);
     this.accents = colorfulShimmer ? COLORFUL_ACCENTS : [0, .2, .6, -.1, .35, -.2, .5].map(lift => `rgb(${this.rgb.map(c => Math.round(lift >= 0 ? c + (255 - c) * lift : c * (1 + lift))).join(',')})`);
-    this.dotStyles = [];
-    for (let c = 0; c < DOT_RGB.length; c++) for (let l = 0; l < ALPHA_LEVELS; l++) {
-      const a = (DOT_BASE_ALPHA[c] * (l + 1)) / ALPHA_LEVELS;
-      this.dotStyles.push(`rgba(${fish.join(',')},${a.toFixed(3)})`);
+    this.wakeStyles = [];
+    for (let l = 0; l < ALPHA_LEVELS; l++) {
+      const a = (DOT_BASE_ALPHA[WAKE] * (l + 1)) / ALPHA_LEVELS;
+      this.wakeStyles.push(`rgba(${fish.join(',')},${a.toFixed(3)})`);
     }
     this.paintBackground();
   }
 
   private bodyColor(level: number) {
     // Preserve upstream contrast from black to white, with the selected color at level 120.
-    const light = clamp((level - 120) / (level < 120 ? 120 : 135), -1, 1);
-    return `rgb(${this.rgb.map(c => Math.round(light < 0 ? c * (1 + light) : c + (255 - c) * light)).join(',')})`;
+    return this.bodyColorLUT[clamp(Math.round(level), 0, 255)];
   }
 
   resize(width: number, height: number, dpr: number) {
@@ -381,39 +440,61 @@ export class AsciiRenderer {
 
     this.canvas.width = Math.round(width * dpr);
     this.canvas.height = Math.round(height * dpr);
-    this.bg.width = this.canvas.width;
-    this.bg.height = this.canvas.height;
+    if (!this.useCssGrid && this.gridOpacity > 0) {
+      this.bg.width = this.canvas.width;
+      this.bg.height = this.canvas.height;
+    } else {
+      this.bg.width = 0;
+      this.bg.height = 0;
+    }
+    this.sheet?.configure(this.cw * dpr, this.ch * dpr, dpr, Math.max(1, Math.round((this.cw - 1) * dpr)));
 
     const n = this.cols * this.rows;
-    this.dotKind = new Uint8Array(n);
-    this.dotPhase = new Float32Array(n);
-    this.dotFreq = new Float32Array(n);
     this.energy = new Float32Array(n);
     this.energyTmp = new Float32Array(n);
     this.heat = new Float32Array(n);
-    this.bucketOf = new Uint8Array(n);
-    this.bucketOrder = new Int32Array(n);
+    this.hasEnergy = false;
+    this.hasHeat = false;
+    this.wakeCells.length = 0;
     this.sharkFlag = new Uint8Array(n);
     this.sharkShade = new Float32Array(n);
     this.sharkKey = new Uint32Array(n);
     this.sharkDepth = new Float32Array(n);
     this.sharkKind = new Uint8Array(n);
     this.sharkGlyph = new Uint16Array(n);
+    this.sharkCells = new Int32Array(n);
+    this.sharkCellStamp = new Uint32Array(n);
+    this.sharkCellCount = 0;
     this.sharkShadow = new Uint8Array(n);
     this.fishStamp = new Uint32Array(n);
+    this.rowMinC = new Int32Array(this.rows);
+    this.rowMaxC = new Int32Array(this.rows);
 
-    for (let i = 0; i < n; i++) {
-      const col = i % this.cols;
-      const row = (i / this.cols) | 0;
-      // No ambient dots: the grid stays black. Only the cyan wake lights cells.
-      this.dotKind[i] = 0;
-      this.dotPhase[i] = hash3(col, row, 23) * Math.PI * 2;
-      this.dotFreq[i] = 0.3 + hash3(col, row, 37) * 1.1;
-    }
     this.paintBackground();
   }
 
   private paintBackground() {
+    if (this.useCssGrid) {
+      this.bg.width = 0;
+      this.bg.height = 0;
+      if (this.gridOpacity === 0 || this.cols === 0) {
+        this.canvas.style.backgroundImage = "";
+        this.canvas.style.backgroundSize = "";
+      } else {
+        const stroke = this.dark ? `rgba(140,165,255,${this.gridOpacity})` : `rgba(77,107,254,${this.gridOpacity})`;
+        const px = 1 / (this.dpr || 1);
+        this.canvas.style.backgroundImage = `linear-gradient(to right, ${stroke} ${px}px, transparent ${px}px), linear-gradient(to bottom, ${stroke} ${px}px, transparent ${px}px)`;
+        this.canvas.style.backgroundSize = `${this.cw}px ${this.ch}px`;
+      }
+      return;
+    }
+    if (this.gridOpacity === 0) {
+      this.bg.width = 0;
+      this.bg.height = 0;
+      return;
+    }
+    this.bg.width = this.canvas.width;
+    this.bg.height = this.canvas.height;
     const g = this.bg.getContext("2d");
     if (!g) return;
     const { width: W, height: H, dpr, cw, ch } = this;
@@ -429,24 +510,39 @@ export class AsciiRenderer {
 
     this.consumeEvents(world);
     this.rasterizeSharks(world.sharks, t);
-    this.depositWake(world);
+    if (this.wake > 0) {
+      this.depositWake(world);
+    }
     this.diffuse(dt);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    ctx.drawImage(this.bg, 0, 0);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!this.useCssGrid && this.gridOpacity > 0 && this.bg.width > 0) {
+      ctx.drawImage(this.bg, 0, 0);
+    }
 
     this.markFish(world);
-    this.drawDots(t);
+    if (this.useAtlas && this.sheet) {
+      if (this.wake > 0 && this.wakeCells.length > 0) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        this.drawDots();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+      if (this.hasHeat) this.drawHeatAtlas();
+      this.drawFishAtlas();
+      this.drawSharksAtlas(t);
+    } else {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (this.wake > 0 && this.wakeCells.length > 0) this.drawDots();
 
-    ctx.font = `${this.glyphMode === 'hanzi' ? 400 : 600} ${Math.round(ch * 0.74)}px ${this.fontFamily}`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
+      ctx.font = `${this.glyphMode === 'hanzi' ? 400 : 600} ${Math.round(ch * 0.74)}px ${this.fontFamily}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
 
-    this.drawHeat();
-    this.drawFish();
-    this.drawSharks(t);
+      if (this.hasHeat) this.drawHeat();
+      this.drawFish();
+      this.drawSharks(t);
+    }
   }
 
   // ── simulation → field ──────────────────────────────────────────────
@@ -476,9 +572,14 @@ export class AsciiRenderer {
     for (const e of world.events) {
       if (e.kind === "eat") {
         this.stamp(this.heat, e.x, e.y, 2, 1);
-        this.stamp(this.energy, e.x, e.y, 3, 0.9);
-      } else {
+        this.hasHeat = true;
+        if (this.wake > 0) {
+          this.stamp(this.energy, e.x, e.y, 3, 0.9);
+          this.hasEnergy = true;
+        }
+      } else if (this.wake > 0) {
         this.stamp(this.energy, e.x, e.y, 6, 1.4);
+        this.hasEnergy = true;
       }
     }
     world.events.length = 0;
@@ -486,44 +587,110 @@ export class AsciiRenderer {
 
   private depositWake(world: World) {
     const { energy } = this;
+    let deposited = false;
     for (const f of world.fish) {
       if (!f.alive) continue;
       const i = this.cellIndex(f.x, f.y);
-      if (i >= 0) energy[i] = Math.min(1.6, energy[i] + 0.012 + f.alarm * 0.03);
+      if (i >= 0) {
+        energy[i] = Math.min(1.6, energy[i] + 0.012 + f.alarm * 0.03);
+        deposited = true;
+      }
     }
     for (const sh of world.sharks) {
       // The tail sweeps the most water.
       for (let k = SHARK_NODES - 6; k < SHARK_NODES; k++) {
         const i = this.cellIndex(sh.nodes[k * 2], sh.nodes[k * 2 + 1]);
-        if (i >= 0) energy[i] = Math.min(1.6, energy[i] + 0.05 + sh.speed * 0.0012);
+        if (i >= 0) {
+          energy[i] = Math.min(1.6, energy[i] + 0.05 + sh.speed * 0.0012);
+          deposited = true;
+        }
       }
     }
     if (world.pointer.active) {
       this.stamp(energy, world.pointer.x, world.pointer.y, 1, 0.08);
+      deposited = true;
     }
+    if (deposited) this.hasEnergy = true;
   }
 
   /** Blur + decay so wakes spread out like ripples and fade. */
   private diffuse(dt: number) {
-    const { cols, rows, energy, energyTmp: tmp, heat } = this;
-    const decay = Math.exp(-dt * 1.5);
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const i = r * cols + c;
-        const l = c > 0 ? energy[i - 1] : energy[i];
-        const rt = c < cols - 1 ? energy[i + 1] : energy[i];
-        const u = r > 0 ? energy[i - cols] : energy[i];
-        const d = r < rows - 1 ? energy[i + cols] : energy[i];
-        tmp[i] = (energy[i] * 4 + l + rt + u + d) * 0.125 * decay;
+    this.wakeCells.length = 0;
+    if (this.wake > 0 && this.hasEnergy) {
+      const { cols, rows, energy, energyTmp: tmp, wake } = this;
+      const factor = 0.125 * Math.exp(-dt * 1.5);
+      const wakeThreshold = 0.45 / wake;
+      let anyEnergy = false;
+      for (let r = 0; r < rows; r++) {
+        const rowOff = r * cols;
+        const upOff = r > 0 ? rowOff - cols : rowOff;
+        const dnOff = r < rows - 1 ? rowOff + cols : rowOff;
+        for (let c = 0; c < cols; c++) {
+          const i = rowOff + c;
+          const e = energy[i];
+          const l = c > 0 ? energy[i - 1] : e;
+          const rt = c < cols - 1 ? energy[i + 1] : e;
+          const u = energy[upOff + c];
+          const d = energy[dnOff + c];
+          const v = (e * 4 + l + rt + u + d) * factor;
+          if (v > 1e-4) {
+            tmp[i] = v;
+            anyEnergy = true;
+            if (v > wakeThreshold) this.wakeCells.push(i);
+          } else {
+            tmp[i] = 0;
+          }
+        }
       }
+      this.energy = tmp;
+      this.energyTmp = energy;
+      this.hasEnergy = anyEnergy;
     }
-    this.energy = tmp;
-    this.energyTmp = energy;
-    const heatDecay = Math.exp(-dt * 2.2);
-    for (let i = 0; i < heat.length; i++) heat[i] *= heatDecay;
+    if (this.hasHeat) {
+      const { heat } = this;
+      const heatDecay = Math.exp(-dt * 2.2);
+      let anyHeat = false;
+      for (let i = 0; i < heat.length; i++) {
+        const h = heat[i];
+        if (h === 0) continue;
+        const nextH = h * heatDecay;
+        if (nextH >= 0.01) {
+          heat[i] = nextH;
+          anyHeat = true;
+        } else {
+          heat[i] = 0;
+        }
+      }
+      this.hasHeat = anyHeat;
+    }
   }
 
   // ── sharks ──────────────────────────────────────────────────────────
+
+  private prepareSpineSegments() {
+    const { spine, segAx, segAy, segSx, segSy, segInvLen2, segLen, segInvLen, segMinX, segMaxX, segMinY, segMaxY } = this;
+    for (let k = 0; k < SHARK_NODES - 1; k++) {
+      const ax = spine[k * 2];
+      const ay = spine[k * 2 + 1];
+      const bx = spine[(k + 1) * 2];
+      const by = spine[(k + 1) * 2 + 1];
+      const sx = bx - ax;
+      const sy = by - ay;
+      const len2 = sx * sx + sy * sy || 1;
+      const len = Math.sqrt(len2);
+      segAx[k] = ax;
+      segAy[k] = ay;
+      segSx[k] = sx;
+      segSy[k] = sy;
+      segInvLen2[k] = 1 / len2;
+      segLen[k] = len;
+      segInvLen[k] = 1 / len;
+      segMinX[k] = ax < bx ? ax : bx;
+      segMaxX[k] = ax > bx ? ax : bx;
+      segMinY[k] = ay < by ? ay : by;
+      segMaxY[k] = ay > by ? ay : by;
+    }
+  }
 
   /**
    * Classify one point against the current shark (spine/arc already built).
@@ -531,50 +698,92 @@ export class AsciiRenderer {
    * Writes hit* fields and returns whether the point is on the shark.
    */
   private sampleShark(px: number, py: number, L: number) {
-    const { spine, arc } = this;
-    const N = SHARK_NODES;
+    this.prepareSpineSegments();
+    return this.sampleSharkFast(px, py, L, 0, SHARK_NODES - 2, -1, Infinity);
+  }
+
+  private sampleSharkFast(px: number, py: number, L: number, kStart: number, kEnd: number, hintK: number, rejectDist2: number) {
+    const { segAx, segAy, segSx, segSy, segInvLen2, segLen, segInvLen, segMinX, segMaxX, segMinY, segMaxY, arc } = this;
     let best = Infinity;
-    let bestS = 0;
-    let bestSign = 1;
-    let bestNx = 0;
-    let bestNy = 0;
-    for (let k = 0; k < N - 1; k++) {
-      const ax = spine[k * 2];
-      const ay = spine[k * 2 + 1];
-      const sx = spine[(k + 1) * 2] - ax;
-      const sy = spine[(k + 1) * 2 + 1] - ay;
-      const len2 = sx * sx + sy * sy || 1;
-      const u = clamp(((px - ax) * sx + (py - ay) * sy) / len2, 0, 1);
-      const qx = ax + sx * u;
-      const qy = ay + sy * u;
-      const d2 = (px - qx) ** 2 + (py - qy) ** 2;
+    let bestK = kStart;
+    let bestU = 0;
+
+    // Warm-start with spatially coherent hint segment so AABB bounds prune ~75% of other segments.
+    if (hintK >= kStart && hintK <= kEnd) {
+      const dxp = px - segAx[hintK];
+      const dyp = py - segAy[hintK];
+      const sx = segSx[hintK];
+      const sy = segSy[hintK];
+      let u = (dxp * sx + dyp * sy) * segInvLen2[hintK];
+      if (u < 0) u = 0;
+      else if (u > 1) u = 1;
+      const rx = dxp - sx * u;
+      const ry = dyp - sy * u;
+      best = rx * rx + ry * ry;
+      bestK = hintK;
+      bestU = u;
+    }
+
+    for (let k = kStart; k <= kEnd; k++) {
+      if (k === hintK) continue;
+      // Lower bound on squared distance to segment AABB.
+      let ex = 0;
+      if (px < segMinX[k]) ex = segMinX[k] - px;
+      else if (px > segMaxX[k]) ex = px - segMaxX[k];
+      const ex2 = ex * ex;
+      if (ex2 >= best) continue;
+      let ey = 0;
+      if (py < segMinY[k]) ey = segMinY[k] - py;
+      else if (py > segMaxY[k]) ey = py - segMaxY[k];
+      if (ex2 + ey * ey >= best) continue;
+
+      const dxp = px - segAx[k];
+      const dyp = py - segAy[k];
+      const sx = segSx[k];
+      const sy = segSy[k];
+      let u = (dxp * sx + dyp * sy) * segInvLen2[k];
+      if (u < 0) u = 0;
+      else if (u > 1) u = 1;
+      const rx = dxp - sx * u;
+      const ry = dyp - sy * u;
+      const d2 = rx * rx + ry * ry;
       if (d2 < best) {
         best = d2;
-        const len = Math.sqrt(len2);
-        bestS = (arc[k] + u * len) / this.arcTotal;
-        bestSign = sx * (py - ay) - sy * (px - ax) >= 0 ? 1 : -1;
-        bestNx = (-sy / len) * bestSign;
-        bestNy = (sx / len) * bestSign;
+        bestK = k;
+        bestU = u;
       }
     }
 
+    this.hitBestK = bestK;
+    if (best > rejectDist2) {
+      this.hitDist = Infinity;
+      this.hitInBody = false;
+      return false;
+    }
+
     const a = Math.sqrt(best);
-    const s = bestS;
+    const sx = segSx[bestK];
+    const sy = segSy[bestK];
+    const invLen = segInvLen[bestK];
+    const s = (arc[bestK] + bestU * segLen[bestK]) / this.arcTotal;
+    const bestSign = sx * (py - segAy[bestK]) - sy * (px - segAx[bestK]) >= 0 ? 1 : -1;
+    const bestNx = -sy * invLen * bestSign;
+    const bestNy = sx * invLen * bestSign;
+
     const u = s * L;
     const shape = this.shape;
     const w = shape.halfWidth(s) * L;
     this.hitDist = a;
     this.hitS = s;
     this.hitV = a * bestSign;
+    this.hitW = w;
+    this.hitInBody = false;
 
-    const head = this.shape.head;
+    const head = shape.head;
     if (head && u < L * (head.sweep + head.depth + head.notch)) {
-      // Cephalofoil: a wide wing across the snout, its tips swept back toward the eyes,
-      // and on a great hammerhead a shallow notch in the middle of the front edge.
       const span = L * head.span;
       const r = a / span;
       const front = L * head.sweep * r * r + L * head.notch * Math.max(0, 1 - r / 0.14);
-      // Full depth almost to the tips, so the wing reads as a solid bar rather than a thin line.
       const depth = L * head.depth * (1 - 0.2 * r * r * r * r);
       if (r <= 1 && u >= front && u <= front + depth) {
         this.hitFlag = r > 0.84 ? FLAG_EYE : FLAG_BODY;
@@ -584,6 +793,7 @@ export class AsciiRenderer {
     }
 
     if (a <= w && ((shape !== humpback && shape !== orca) || s <= .945)) {
+      this.hitInBody = true;
       const across = a / (w || 1);
       // Rounded back lit from the top-left; flanks fall off into shadow.
       const facing = (bestNx * -0.6 + bestNy * -0.8) * across;
@@ -671,10 +881,17 @@ export class AsciiRenderer {
    * Fully covered cells become solid skin; partial cells become edge glyphs.
    */
   private rasterizeSharks(sharks: Shark[], t: number) {
-    const { sharkFlag, sharkShade, sharkKey, sharkDepth, sharkKind, sharkShadow, spine, arc, cw, ch, cols, rows } = this;
-    sharkFlag.fill(0);
-    sharkShadow.fill(0);
-    this.sharkGlyph.fill(0);
+    const { sharkFlag, sharkShade, sharkKey, sharkDepth, sharkKind, sharkShadow, sharkCells, sharkCellStamp, spine, arc, cw, ch, cols, rows } = this;
+    // Clear only previous frame's active shark cells when sparse.
+    for (let idx = 0; idx < this.sharkCellCount; idx++) {
+      const ci = sharkCells[idx];
+      sharkFlag[ci] = 0;
+      this.sharkGlyph[ci] = 0;
+    }
+    this.sharkCellCount = 0;
+    const frameStamp = ++this.sharkFrame;
+    const subRadius = Math.sqrt((0.25 * cw) ** 2 + (0.22 * ch) ** 2);
+    const flickerTick = Math.floor(t * 6);
 
     for (const sh of sharks) {
       const L = sh.length;
@@ -683,8 +900,9 @@ export class AsciiRenderer {
       const swim = clamp(sh.speed / 60, 0.4, 1.4);
       this.shape = SHAPES[sh.kind];
       this.sharkId = sh.id;
+      const isWhale = sh.kind === 'whale' || sh.kind === 'orca';
       const kindIndex = KINDS.indexOf(sh.kind);
-      const secretCells = this.glyphMode === 'hanzi' && (sh.kind === 'whale' || sh.kind === 'orca') && sh.id === 1 ? [-1, -1, -1, -1] : null;
+      const secretCells = this.glyphMode === 'hanzi' && isWhale && sh.id === 1 ? [-1, -1, -1, -1] : null;
       const secretDistances = [Infinity, Infinity, Infinity, Infinity];
 
       // Travelling body wave, growing toward the tail.
@@ -694,7 +912,7 @@ export class AsciiRenderer {
         const b = Math.min(N - 1, k + 1);
         let tx = n[a * 2] - n[b * 2];
         let ty = n[a * 2 + 1] - n[b * 2 + 1];
-        const tl = Math.hypot(tx, ty) || 1;
+        const tl = Math.sqrt(tx * tx + ty * ty) || 1;
         tx /= tl;
         ty /= tl;
         const amp = L * 0.05 * (0.1 + 0.9 * Math.pow(s, 1.8)) * swim * this.bodySwing;
@@ -704,11 +922,12 @@ export class AsciiRenderer {
       }
       arc[0] = 0;
       for (let k = 1; k < N; k++) {
-        arc[k] =
-          arc[k - 1] +
-          Math.hypot(spine[k * 2] - spine[(k - 1) * 2], spine[k * 2 + 1] - spine[(k - 1) * 2 + 1]);
+        const dx = spine[k * 2] - spine[(k - 1) * 2];
+        const dy = spine[k * 2 + 1] - spine[(k - 1) * 2 + 1];
+        arc[k] = arc[k - 1] + Math.sqrt(dx * dx + dy * dy);
       }
       this.arcTotal = arc[N - 1] || 1;
+      this.prepareSpineSegments();
 
       // Bank into turns: the inside fin foreshortens, the outside one spreads.
       const bank = clamp(sh.turn * 0.45, -0.35, 0.35);
@@ -717,69 +936,130 @@ export class AsciiRenderer {
       this.finTipRight = L * reachFin * flex * (1 - bank);
       this.finTipLeft = L * reachFin * flex * (1 + bank);
 
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (let k = 0; k < N; k++) {
-        minX = Math.min(minX, spine[k * 2]);
-        maxX = Math.max(maxX, spine[k * 2]);
-        minY = Math.min(minY, spine[k * 2 + 1]);
-        maxY = Math.max(maxY, spine[k * 2 + 1]);
-      }
       const reach = Math.max(L * 0.36, this.finTipLeft, this.finTipRight);
-      const c0 = Math.max(0, Math.floor((minX - reach) / cw));
-      const c1 = Math.min(cols - 1, Math.floor((maxX + reach) / cw));
-      const r0 = Math.max(0, Math.floor((minY - reach) / ch));
-      const r1 = Math.min(rows - 1, Math.floor((maxY + reach) / ch));
-      if (c0 > c1 || r0 > r1) continue;
+      const maxBodyW = (this.shape === orca ? 0.165 : 0.14) * L;
+      const finReach = Math.max(this.finTipLeft, this.finTipRight);
+      const flukeReach = 0.24 * L;
+      const padCell = Math.max(cw, ch) + subRadius;
 
-      const skipBeyond = reach + Math.hypot(cw, ch);
+      // Build tight per-row column spans from the 19 spine capsules instead of scanning a loose rectangle.
+      const { rowMinC, rowMaxC, segMinX, segMaxX, segMinY, segMaxY } = this;
+      rowMinC.fill(cols);
+      rowMaxC.fill(-1);
+      let rMin = rows;
+      let rMax = -1;
+      for (let k = 0; k < N - 1; k++) {
+        const s0 = arc[k] / this.arcTotal;
+        const s1 = arc[k + 1] / this.arcTotal;
+        let rad = isWhale ? maxBodyW : reach;
+        if (isWhale) {
+          if (s1 >= 0.18 && s0 <= 0.52) rad = Math.max(rad, finReach);
+          if (s1 >= 0.80) rad = Math.max(rad, flukeReach);
+        }
+        rad += padCell;
+        const sr0 = Math.max(0, Math.floor((segMinY[k] - rad) / ch));
+        const sr1 = Math.min(rows - 1, Math.floor((segMaxY[k] + rad) / ch));
+        const sc0 = Math.max(0, Math.floor((segMinX[k] - rad) / cw));
+        const sc1 = Math.min(cols - 1, Math.floor((segMaxX[k] + rad) / cw));
+        if (sr0 > sr1 || sc0 > sc1) continue;
+        if (sr0 < rMin) rMin = sr0;
+        if (sr1 > rMax) rMax = sr1;
+        for (let r = sr0; r <= sr1; r++) {
+          if (sc0 < rowMinC[r]) rowMinC[r] = sc0;
+          if (sc1 > rowMaxC[r]) rowMaxC[r] = sc1;
+        }
+      }
+      if (rMin > rMax) continue;
+
+      const skipBeyond = reach + subRadius;
+      const skipBeyond2 = skipBeyond * skipBeyond;
+      const ds = subRadius / (L || 1);
+      const halfCw = cw * 0.5;
+      const halfCh = ch * 0.5;
+      const s0x = SUBSAMPLES[0] * cw, s0y = SUBSAMPLES[1] * ch;
+      const s1x = SUBSAMPLES[2] * cw, s1y = SUBSAMPLES[3] * ch;
+      const s2x = SUBSAMPLES[4] * cw, s2y = SUBSAMPLES[5] * ch;
+      const s3x = SUBSAMPLES[6] * cw, s3y = SUBSAMPLES[7] * ch;
+      const invCw09 = 1 / (cw * 0.9);
       const shadowDc = Math.round((L * 0.035) / cw) + 1;
       const shadowDr = Math.round((L * 0.02) / ch) + 1;
+      const lastSeg = N - 2;
 
-      for (let r = r0; r <= r1; r++) {
+      for (let r = rMin; r <= rMax; r++) {
+        const c0 = rowMinC[r];
+        const c1 = rowMaxC[r];
+        if (c0 > c1) continue;
+        const y = r * ch;
+        const cy = y + halfCh;
+        const rowOff = r * cols;
+        let hintK = -1;
         for (let c = c0; c <= c1; c++) {
           const x = c * cw;
-          const y = r * ch;
-          const centerHit = this.sampleShark(x + cw / 2, y + ch / 2, L);
-          if (!centerHit && this.hitDist > skipBeyond) continue;
+          const centerHit = this.sampleSharkFast(x + halfCw, cy, L, 0, lastSeg, hintK, skipBeyond2);
+          const bestK = this.hitBestK;
+          hintK = bestK;
+          const dist = this.hitDist;
+          if (!centerHit) {
+            if (dist > skipBeyond) continue;
+            if (isWhale && !whaleSubsampleMayHit(this.shape === orca, this.hitS, dist, this.hitW, L, finReach, subRadius, ds)) {
+              continue;
+            }
+          }
           const flag = this.hitFlag;
           const shade = this.hitShade;
           const s = this.hitS;
           const v = this.hitV;
+          const w = this.hitW;
+          const inBody = this.hitInBody;
 
           let hits = centerHit ? 1 : 0;
-          for (let k = 0; k < SUBSAMPLES.length; k += 2) {
-            if (this.sampleShark(x + SUBSAMPLES[k] * cw, y + SUBSAMPLES[k + 1] * ch, L)) hits++;
+          if (centerHit && inBody && s > 0.06 && s < 0.88 && dist + 1.35 * subRadius <= w) {
+            // Deep interior: all 4 subsamples are guaranteed inside the body.
+            hits = 5;
+          } else {
+            // Subsamples are within a few pixels of center; restrict search to neighbouring spine segments.
+            const kLo = bestK > 2 ? bestK - 2 : 0;
+            const kHi = bestK + 2 < lastSeg ? bestK + 2 : lastSeg;
+            if (this.sampleSharkFast(x + s0x, y + s0y, L, kLo, kHi, bestK, skipBeyond2)) hits++;
+            if (this.sampleSharkFast(x + s1x, y + s1y, L, kLo, kHi, bestK, skipBeyond2)) hits++;
+            if (!(centerHit && hits >= 3)) {
+              if (this.sampleSharkFast(x + s2x, y + s2y, L, kLo, kHi, bestK, skipBeyond2)) hits++;
+              if (!(centerHit && hits >= 3)) {
+                if (this.sampleSharkFast(x + s3x, y + s3y, L, kLo, kHi, bestK, skipBeyond2)) hits++;
+              }
+            }
           }
           if (hits === 0) continue;
-          const coverage = hits / 5;
+          const coverage = hits * 0.2;
 
-          const i = r * cols + c;
+          const i = rowOff + c;
+          if (sharkCellStamp[i] !== frameStamp) {
+            sharkCellStamp[i] = frameStamp;
+            sharkCells[this.sharkCellCount++] = i;
+          }
           // Body-anchored key so each glyph rides along with the skin.
-          const key = (hash3(Math.round(s * 52), Math.round(v / (cw * 0.9)), sh.id) * 4294967295) >>> 0;
+          const key = (hash3(Math.round(s * 52), Math.round(v * invCw09), sh.id) * 4294967295) >>> 0;
           sharkKey[i] = key;
           sharkDepth[i] = sh.depth;
           sharkKind[i] = kindIndex;
 
           if (centerHit && coverage >= 0.6) {
             sharkFlag[i] = flag;
-            if (this.glyphMode === 'hanzi' && (sh.kind === 'whale' || sh.kind === 'orca')) {
+            if (this.glyphMode === 'hanzi' && isWhale) {
               // s and v follow the bent spine, so anatomical labels swim with the body.
               const glyph = flag === FLAG_EYE ? '目'
                 : flag === FLAG_FIN ? (s >= .84 ? '尾' : '鳍')
                 : flag === FLAG_RIDGE ? '鳍'
                 : s < .1 ? '吻'
-                : s < .6 && Math.abs(v) < this.shape.halfWidth(s) * L * .32 ? '背' : '';
+                : s < .6 && Math.abs(v) < w * .32 ? '背' : '';
               this.sharkGlyph[i] = glyph ? glyph.charCodeAt(0) : 0;
               if (secretCells && !glyph && flag === FLAG_BODY && v > 0 && s >= .28 && s < .64) {
                 const slot = Math.min(3, Math.floor((s - .28) / .09));
-                const distance = ((s - (.325 + slot * .09)) * L) ** 2 + (v - this.shape.halfWidth(s) * L * .6) ** 2;
+                const distance = ((s - (.325 + slot * .09)) * L) ** 2 + (v - w * .6) ** 2;
                 if (distance < secretDistances[slot]) { secretDistances[slot] = distance; secretCells[slot] = i; }
               }
             } else this.sharkGlyph[i] = 0;
-            const flicker = (hash3(c, r, Math.floor(t * 6)) - 0.5) * 0.06;
+            const flicker = (hash3(c, r, flickerTick) - 0.5) * 0.06;
             sharkShade[i] = clamp(shade + flicker, 0, 1);
             const sc = c + shadowDc;
             const sr = r + shadowDr;
@@ -799,10 +1079,14 @@ export class AsciiRenderer {
   }
 
   private drawSharks(t: number) {
-    const { ctx, cols, rows, cw, ch, sharkFlag, sharkShade, sharkKey, sharkDepth, sharkKind } = this;
+    const { ctx, cols, cw, ch, sharkFlag, sharkShade, sharkKey, sharkDepth, sharkKind, sharkCells, sharkCellCount } = this;
     const glyphs = GLYPHS[this.glyphMode];
-    const n = cols * rows;
-    for (let i = 0; i < n; i++) {
+    const maxW = Math.max(1, cw - 1);
+    const halfCw = cw * 0.5;
+    const halfCh = ch * 0.5 + 1;
+    let lastFill = "";
+    for (let idx = 0; idx < sharkCellCount; idx++) {
+      const i = sharkCells[idx];
       const flag = sharkFlag[i];
       if (!flag) continue;
       const col = i % cols;
@@ -822,11 +1106,9 @@ export class AsciiRenderer {
         // Soft, anti-aliased silhouette: no block, just a light glyph.
         const set = shade >= 0.5 ? glyphs.edgeHeavy : glyphs.edgeLight;
         const g = (70 + shade * 80) * dim;
-        ctx.fillStyle =
-          roll < 0.07
-            ? this.accents[key % this.accents.length]
-            : this.bodyColor(g);
-        ctx.fillText(set[(key >>> 8) % set.length], x + cw / 2, y + ch / 2 + 1, Math.max(1, cw - 1));
+        const edgeFill = roll < 0.07 ? this.accents[key % this.accents.length] : this.bodyColor(g);
+        if (edgeFill !== lastFill) { ctx.fillStyle = edgeFill; lastFill = edgeFill; }
+        ctx.fillText(set[(key >>> 8) % set.length], x + halfCw, y + halfCh, maxW);
         continue;
       }
 
@@ -851,8 +1133,8 @@ export class AsciiRenderer {
       }
       level *= dim;
       if (this.sharkGlyph[i]) glyph = String.fromCharCode(this.sharkGlyph[i]);
-      // Tinted per species; the classic tint is a cool blue-grey, like a back seen through deep water.
-      ctx.fillStyle = flag === FLAG_WHITE ? '#f5f5f0' : flag === FLAG_EYE && this.eyeColor ? this.eyeColor : this.bodyColor(level);
+      const bgFill = flag === FLAG_WHITE ? '#f5f5f0' : flag === FLAG_EYE && this.eyeColor ? this.eyeColor : this.bodyColor(level);
+      if (bgFill !== lastFill) { ctx.fillStyle = bgFill; lastFill = bgFill; }
       ctx.fillRect(x + 1, y + 1, cw - 1, ch - 1);
 
       let color: string;
@@ -863,8 +1145,112 @@ export class AsciiRenderer {
       else if (roll < 0.09) color = this.accents[key % this.accents.length];
       else if (roll < 0.13) color = "#ffffff";
       else color = shade > 0.55 ? "#181818" : "#eeeeee";
-      ctx.fillStyle = color;
-      ctx.fillText(glyph, x + cw / 2, y + ch / 2 + 1, Math.max(1, cw - 1));
+      if (color !== lastFill) { ctx.fillStyle = color; lastFill = color; }
+      ctx.fillText(glyph, x + halfCw, y + halfCh, maxW);
+    }
+  }
+
+  /**
+   * Two-pass GPU-friendly whale draw using the packed GlyphSheet atlas:
+   * Pass 1 batches all solid background blocks by quantized colour bucket (at most ~30 fillStyle sets).
+   * Pass 2 blits all glyphs from a single offscreen texture via drawImage (zero fillText calls).
+   */
+  private drawSharksAtlas(t: number) {
+    const { ctx, cols, cw, ch, dpr, sharkFlag, sharkShade, sharkKey, sharkDepth, sharkKind, sharkCells, sharkCellCount, rectBuckets, rectBucketStyles, glyphQueueCell, glyphQueueChar, glyphQueueColor } = this;
+    const sheet = this.sheet!;
+    const glyphs = GLYPHS[this.glyphMode];
+    for (let b = 0; b < rectBuckets.length; b++) rectBuckets[b].length = 0;
+    glyphQueueCell.length = 0;
+    glyphQueueChar.length = 0;
+    glyphQueueColor.length = 0;
+
+    for (let idx = 0; idx < sharkCellCount; idx++) {
+      const i = sharkCells[idx];
+      const flag = sharkFlag[i];
+      if (!flag) continue;
+      const key = sharkKey[i];
+      const shade = sharkShade[i];
+      const dim = 0.7 + 0.3 * sharkDepth[i];
+      const tick = Math.floor(t * 2.4 + (key % 997) / 97);
+      const roll = hash3(key, tick, 7);
+
+      if (flag === FLAG_EDGE) {
+        const set = shade >= 0.5 ? glyphs.edgeHeavy : glyphs.edgeLight;
+        const g = (70 + shade * 80) * dim;
+        // Quantize edge shades to 32 levels so the glyph sheet stays compact.
+        const edgeColor = roll < 0.07 ? this.accents[key % this.accents.length] : this.bodyColorLUT[clamp(Math.round(g) & 0xf8, 0, 255)];
+        glyphQueueCell.push(i);
+        glyphQueueChar.push(set[(key >>> 8) % set.length]);
+        glyphQueueColor.push(edgeColor);
+        continue;
+      }
+
+      let level: number;
+      let glyph: string;
+      if (flag === FLAG_RIDGE) {
+        level = 226;
+        glyph = glyphs.ridge[(key >>> 8) % glyphs.ridge.length];
+      } else if (flag === FLAG_EYE) {
+        level = 46 + shade * 160;
+        glyph = glyphs.eye;
+      } else if (flag === FLAG_MARK) {
+        level = 24 + shade * 22;
+        glyph = glyphs.mark[(key >>> 8) % glyphs.mark.length];
+      } else if (flag === FLAG_FIN) {
+        level = 40 + shade * 120;
+        glyph = glyphs.fin[(key >>> 8) % glyphs.fin.length];
+      } else {
+        level = 46 + shade * 160;
+        const jitter = ((key >>> 4) % 3) - 1;
+        glyph = glyphs.skin[clamp(Math.floor((1 - shade) * (glyphs.skin.length - .01)) + jitter, 0, glyphs.skin.length - 1)];
+      }
+      level *= dim;
+      if (this.sharkGlyph[i]) glyph = String.fromCharCode(this.sharkGlyph[i]);
+
+      let bgBucket: number;
+      if (flag === FLAG_WHITE) bgBucket = 64;
+      else if (flag === FLAG_EYE && this.eyeColor) bgBucket = this.eyeColor === '#000000' ? 65 : 66;
+      else bgBucket = clamp(Math.round(level) >> 2, 0, 63);
+      rectBuckets[bgBucket].push(i);
+
+      let color: string;
+      if (flag === FLAG_WHITE) color = '#181818';
+      else if (flag === FLAG_EYE && this.eyeColor) color = this.eyeColor === '#000000' ? '#ffffff' : '#181818';
+      else if (flag === FLAG_EYE) color = shade > 0.55 ? '#181818' : '#eeeeee';
+      else if (flag === FLAG_MARK) {
+        const [tr, tg, tb] = SHAPES[KINDS[sharkKind[i]]].tint;
+        color = `rgb(${Math.round(70 * tr)},${Math.round(70 * tg)},${Math.round(70 * tb)})`;
+      } else if (roll < 0.09) color = this.accents[key % this.accents.length];
+      else if (roll < 0.13) color = "#ffffff";
+      else color = shade > 0.55 ? "#181818" : "#eeeeee";
+
+      glyphQueueCell.push(i);
+      glyphQueueChar.push(glyph);
+      glyphQueueColor.push(color);
+    }
+
+    // Pass 1: batched background rectangles in device pixels.
+    const rectW = Math.max(1, Math.round((cw - 1) * dpr));
+    const rectH = Math.max(1, Math.round((ch - 1) * dpr));
+    const off = Math.round(dpr);
+    for (let b = 0; b < rectBuckets.length; b++) {
+      const bucket = rectBuckets[b];
+      if (bucket.length === 0) continue;
+      ctx.fillStyle = rectBucketStyles[b];
+      for (let k = 0; k < bucket.length; k++) {
+        const i = bucket[k];
+        const dx = Math.round((i % cols) * cw * dpr) + off;
+        const dy = Math.round(((i / cols) | 0) * ch * dpr) + off;
+        ctx.fillRect(dx, dy, rectW, rectH);
+      }
+    }
+
+    // Pass 2: single-texture glyph blits in device pixels.
+    for (let k = 0; k < glyphQueueCell.length; k++) {
+      const i = glyphQueueCell[k];
+      const dx = Math.round((i % cols) * cw * dpr);
+      const dy = Math.round(((i / cols) | 0) * ch * dpr);
+      sheet.draw(ctx, glyphQueueChar[k], glyphQueueColor[k], dx, dy);
     }
   }
 
@@ -895,88 +1281,89 @@ export class AsciiRenderer {
   private drawFish() {
     const { ctx, cw, ch, cols, fishBuckets } = this;
     const glyphs = GLYPHS[this.glyphMode].fish;
+    const maxW = Math.max(1, cw - 1);
+    const halfCw = cw * 0.5;
+    const halfCh = ch * 0.5 + 1;
     for (let b = 0; b < fishBuckets.length; b++) {
       const bucket = fishBuckets[b];
       if (!bucket.length) continue;
       ctx.fillStyle = this.fishStyles[b];
       for (const i of bucket) {
-        ctx.fillText(glyphs[i % glyphs.length], (i % cols) * cw + cw / 2, ((i / cols) | 0) * ch + ch / 2 + 1, Math.max(1, cw - 1));
+        ctx.fillText(glyphs[i % glyphs.length], (i % cols) * cw + halfCw, ((i / cols) | 0) * ch + halfCh, maxW);
+      }
+    }
+  }
+
+  private drawFishAtlas() {
+    const { ctx, cw, ch, dpr, cols, fishBuckets } = this;
+    const sheet = this.sheet!;
+    const glyphs = GLYPHS[this.glyphMode].fish;
+    for (let b = 0; b < fishBuckets.length; b++) {
+      const bucket = fishBuckets[b];
+      if (!bucket.length) continue;
+      const color = this.fishStyles[b];
+      for (let k = 0; k < bucket.length; k++) {
+        const i = bucket[k];
+        sheet.draw(ctx, glyphs[i % glyphs.length], color, Math.round((i % cols) * cw * dpr), Math.round(((i / cols) | 0) * ch * dpr));
       }
     }
   }
 
   private drawHeat() {
     const { ctx, heat, cols, cw, ch } = this;
+    const maxW = Math.max(1, cw - 1);
     for (let i = 0; i < heat.length; i++) {
       const h = heat[i];
       if (h < 0.08) continue;
       const col = i % cols;
       const row = (i / cols) | 0;
       ctx.fillStyle = `rgba(${this.rgb.join(',')},${Math.min(1, h * 1.6).toFixed(2)})`;
-      ctx.fillText(h > 0.6 ? "*" : "·", col * cw + cw / 2, row * ch + ch / 2 + 1, Math.max(1, cw - 1));
+      ctx.fillText(h > 0.6 ? "*" : "·", col * cw + cw / 2, row * ch + ch / 2 + 1, maxW);
+    }
+  }
+
+  private drawHeatAtlas() {
+    const { ctx, heat, cols, cw, ch, dpr } = this;
+    const sheet = this.sheet!;
+    for (let i = 0; i < heat.length; i++) {
+      const h = heat[i];
+      if (h < 0.08) continue;
+      const col = i % cols;
+      const row = (i / cols) | 0;
+      const alpha = (Math.round(Math.min(1, h * 1.6) * 5) / 5).toFixed(1);
+      const color = `rgba(${this.rgb[0]},${this.rgb[1]},${this.rgb[2]},${alpha})`;
+      sheet.draw(ctx, h > 0.6 ? "*" : "·", color, Math.round(col * cw * dpr), Math.round(row * ch * dpr));
     }
   }
 
   /**
-   * Every cell's dot twinkles on its own clock, is modulated by slow
-   * caustic light bands, and flares cyan where the wake field is strong.
-   * Dots are bucketed by colour/alpha so each bucket is one fillStyle.
+   * Sparse wake rendering: only iterates cells flagged during diffuse() whose
+   * wake intensity exceeds the visibility threshold, avoiding full-grid scans
+   * and per-frame TypedArray allocations.
    */
-  private drawDots(t: number) {
-    const { ctx, cols, rows, cw, ch, dotKind, dotPhase, dotFreq, energy, sharkFlag, sharkShadow, fishStamp, frameId } = this;
-    const { bucketOf, bucketOrder, bucketCounts } = this;
-    const n = cols * rows;
-    const SKIP = bucketCounts.length - 1;
-    bucketCounts.fill(0);
-
-    for (let i = 0; i < n; i++) {
-      const e = energy[i] * this.wake;
-      const kind = dotKind[i];
-      if (sharkFlag[i] || fishStamp[i] === frameId || (kind === 0 && e < 0.45)) {
-        bucketOf[i] = SKIP;
-        continue;
-      }
-      let bucket: number;
-      if (e > 0.45) {
-        const level = clamp(Math.floor((e - 0.45) * 5), 0, ALPHA_LEVELS - 1);
-        bucket = WAKE * ALPHA_LEVELS + level;
-      } else {
+  private drawDots() {
+    const { ctx, cols, cw, ch, energy, sharkFlag, fishStamp, frameId, wakeCells, wakeBuckets, wakeStyles, wake } = this;
+    for (let b = 0; b < ALPHA_LEVELS; b++) wakeBuckets[b].length = 0;
+    for (let k = 0; k < wakeCells.length; k++) {
+      const i = wakeCells[k];
+      if (sharkFlag[i] || fishStamp[i] === frameId) continue;
+      const e = energy[i] * wake;
+      if (e <= 0.45) continue;
+      const level = clamp(Math.floor((e - 0.45) * 5), 0, ALPHA_LEVELS - 1);
+      wakeBuckets[level].push(i);
+    }
+    const size = Math.max(2, Math.round(cw * 0.19)) + 1;
+    const xOff = cw * 0.66 - size / 2;
+    const yOff = ch * 0.64 - size / 2;
+    for (let b = 0; b < ALPHA_LEVELS; b++) {
+      const bucket = wakeBuckets[b];
+      if (bucket.length === 0) continue;
+      ctx.fillStyle = wakeStyles[b];
+      for (let k = 0; k < bucket.length; k++) {
+        const i = bucket[k];
         const col = i % cols;
         const row = (i / cols) | 0;
-        // Dots stay bright and crisp; the twinkle is a gentle breathe, not a fade.
-        const twinkle = 0.5 + 0.5 * Math.sin(t * dotFreq[i] + dotPhase[i]);
-        const caustic = 0.85 + 0.15 * Math.sin(col * 0.11 + t * 0.35) * Math.sin(row * 0.17 - t * 0.27);
-        let v = clamp((0.55 + 0.45 * twinkle) * caustic + e * 2, 0, 1);
-        if (sharkShadow[i]) v *= 0.2;
-        bucket = (kind - 1) * ALPHA_LEVELS + clamp(Math.floor(v * ALPHA_LEVELS), 0, ALPHA_LEVELS - 1);
-      }
-      bucketOf[i] = bucket;
-      bucketCounts[bucket]++;
-    }
-
-    // Counting sort cells by bucket.
-    const starts = new Int32Array(bucketCounts.length);
-    for (let b = 1; b < bucketCounts.length; b++) starts[b] = starts[b - 1] + bucketCounts[b - 1];
-    const cursor = starts.slice();
-    for (let i = 0; i < n; i++) {
-      const b = bucketOf[i];
-      if (b !== SKIP) bucketOrder[cursor[b]++] = i;
-    }
-
-    const small = Math.max(2, Math.round(cw * 0.19));
-    const large = small + 1;
-    for (let b = 0; b < SKIP; b++) {
-      const count = bucketCounts[b];
-      if (!count) continue;
-      ctx.fillStyle = this.dotStyles[b];
-      const size = b >= WAKE * ALPHA_LEVELS ? large : small;
-      const start = starts[b];
-      for (let k = start; k < start + count; k++) {
-        const i = bucketOrder[k];
-        const col = i % cols;
-        const row = (i / cols) | 0;
-        // Sit the dot low-right in its cell, as in the reference.
-        ctx.fillRect(Math.round(col * cw + cw * 0.66 - size / 2), Math.round(row * ch + ch * 0.64 - size / 2), size, size);
+        ctx.fillRect(Math.round(col * cw + xOff), Math.round(row * ch + yOff), size, size);
       }
     }
   }

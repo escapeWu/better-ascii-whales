@@ -75,42 +75,87 @@ export class InkRamp {
 }
 
 /**
- * Pre-rendered glyph tiles keyed by glyph + colour, blitted with drawImage.
- * Colours come from small quantised palettes, so the cache stays bounded.
+ * Pre-rendered glyph tiles packed into a single offscreen sprite-sheet canvas,
+ * blitted with drawImage() to avoid creating thousands of separate DOM canvases
+ * and GPU texture switches.
  */
+const MAX_ATLAS_DIM = 2048;
+
 export class GlyphAtlas {
   constructor(family) {
     this.family = family;
     this.tiles = new Map();
     this.px = 0;
+    this.canvas = document.createElement("canvas");
+    this.ctx = null;
+    this.cols = 1;
+    this.capacity = 0;
+    this.nextSlot = 0;
+    this.font = "";
+    this.baseline = 0;
   }
 
   setCell(cellPx) {
-    if (cellPx === this.px) return;
-    this.px = cellPx;
+    const px = Math.max(1, Math.round(cellPx));
+    if (px === this.px && this.ctx) return;
+    this.px = px;
     this.tiles.clear();
-    const g = document.createElement("canvas").getContext("2d");
-    g.font = fontCss(Math.round(cellPx * 0.86), this.family);
-    // Centre on a full-height reference kanji so every glyph shares one baseline.
-    const m = g.measureText("国");
-    this.baseline = cellPx / 2 + (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    this.nextSlot = 0;
+    const targetW = Math.min(MAX_ATLAS_DIM, Math.max(px * 8, 1024));
+    this.cols = Math.max(1, Math.floor(targetW / px));
+    const maxRows = Math.max(1, Math.floor(MAX_ATLAS_DIM / px));
+    const rows = Math.min(maxRows, Math.max(8, Math.ceil(512 / this.cols)));
+    this.capacity = this.cols * rows;
+    this.canvas.width = this.cols * px;
+    this.canvas.height = rows * px;
+    const g = this.canvas.getContext("2d", { alpha: true });
+    this.ctx = g;
+    this.font = fontCss(Math.max(1, Math.round(px * 0.86)), this.family);
+    if (g) {
+      g.font = this.font;
+      g.textAlign = "center";
+      g.textBaseline = "alphabetic";
+      // Centre on a full-height reference kanji so every glyph shares one baseline.
+      const m = g.measureText("国");
+      this.baseline = px / 2 + (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    }
   }
 
-  get(glyph, color) {
-    const key = glyph + color;
-    let tile = this.tiles.get(key);
-    if (tile) return tile;
-    if (this.tiles.size > 6000) this.tiles.clear();
+  draw(target, glyph, color, dx, dy) {
+    const g = this.ctx;
+    if (!g || this.capacity === 0) return;
+    const key = glyph + "\0" + color;
+    let packed = this.tiles.get(key);
+    if (packed === undefined) {
+      if (this.nextSlot >= this.capacity) {
+        this.tiles.clear();
+        this.nextSlot = 0;
+        g.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      }
+      const slot = this.nextSlot++;
+      const px = this.px;
+      const sx = (slot % this.cols) * px;
+      const sy = ((slot / this.cols) | 0) * px;
+      g.clearRect(sx, sy, px, px);
+      g.font = this.font;
+      g.textAlign = "center";
+      g.textBaseline = "alphabetic";
+      g.fillStyle = color;
+      g.fillText(glyph, sx + px / 2, sy + this.baseline);
+      packed = (sy << 16) | sx;
+      this.tiles.set(key, packed);
+    }
     const px = this.px;
-    tile = document.createElement("canvas");
-    tile.width = tile.height = px;
-    const g = tile.getContext("2d");
-    g.font = fontCss(Math.round(px * 0.86), this.family);
-    g.textAlign = "center";
-    g.textBaseline = "alphabetic";
-    g.fillStyle = color;
-    g.fillText(glyph, px / 2, this.baseline);
-    this.tiles.set(key, tile);
-    return tile;
+    target.drawImage(this.canvas, packed & 0xffff, packed >>> 16, px, px, dx, dy, px, px);
+  }
+
+  dispose() {
+    this.tiles.clear();
+    this.nextSlot = 0;
+    this.capacity = 0;
+    this.px = 0;
+    this.ctx = null;
+    this.canvas.width = 0;
+    this.canvas.height = 0;
   }
 }

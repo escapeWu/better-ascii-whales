@@ -66,6 +66,7 @@
     "typescript": "^5.7.0"
   },
   "engines": {
+    "dsh": "^0.2.3-alpha.3",
     "node": ">=22"
   },
   "main": "lib/index.js"

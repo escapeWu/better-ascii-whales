@@ -273,6 +273,7 @@ export class World {
     const R2 = R * R;
     const foreignSep = this.foreignSep;
     const size = this.perception;
+    const invSize = 1 / size;
     const cols = this.bucketCols;
     const rows = this.bucketRows;
     const head = this.bucketHead;
@@ -280,6 +281,45 @@ export class World {
     const cur = this.tmp;
     const calmDecay = Math.exp(-dt * 0.7);
     const contagion = Math.min(1, dt * 6);
+    const blindCos2 = BLIND_COS * BLIND_COS;
+    const pr = 130;
+    const pr2 = pr * pr;
+    const pointerActive = pointer.active;
+    const px = pointer.x;
+    const py = pointer.y;
+
+    // Precompute per-shark heading trig and front-half fear AABB once per step.
+    const sharkCount = sharks.length;
+    const shCos = new Float32Array(sharkCount);
+    const shSin = new Float32Array(sharkCount);
+    const shFearR = new Float32Array(sharkCount);
+    const shFearR2 = new Float32Array(sharkCount);
+    const shMinX = new Float32Array(sharkCount);
+    const shMaxX = new Float32Array(sharkCount);
+    const shMinY = new Float32Array(sharkCount);
+    const shMaxY = new Float32Array(sharkCount);
+    for (let s = 0; s < sharkCount; s++) {
+      const sh = sharks[s];
+      const fearR = sh.length * 0.6 + 60;
+      shCos[s] = Math.cos(sh.heading);
+      shSin[s] = Math.sin(sh.heading);
+      shFearR[s] = fearR;
+      shFearR2[s] = fearR * fearR;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      const nodes = sh.nodes;
+      for (let k = 0; k <= 12; k += 3) {
+        const nx = nodes[k * 2];
+        const ny = nodes[k * 2 + 1];
+        if (nx < minX) minX = nx;
+        if (nx > maxX) maxX = nx;
+        if (ny < minY) minY = ny;
+        if (ny > maxY) maxY = ny;
+      }
+      shMinX[s] = minX - fearR;
+      shMaxX[s] = maxX + fearR;
+      shMinY[s] = minY - fearR;
+      shMaxY[s] = maxY + fearR;
+    }
 
     for (let i = 0; i < fish.length; i++) {
       const f = fish[i];
@@ -288,10 +328,10 @@ export class World {
       // Alarmed fish want more room: the school flashes apart around a
       // shark and closes back up once the threat fades.
       const spread = 1 + 1.8 * f.alarm;
-      const sepX = this.sepX[f.species] * spread;
-      const sepY = this.sepY[f.species] * spread;
+      const invSepX = 1 / (this.sepX[f.species] * spread);
+      const invSepY = 1 / (this.sepY[f.species] * spread);
 
-      const speed = Math.hypot(f.vx, f.vy) || 1;
+      const speed = Math.sqrt(f.vx * f.vx + f.vy * f.vy) || 1;
       const hx = f.vx / speed;
       const hy = f.vy / speed;
 
@@ -306,11 +346,16 @@ export class World {
       let n = 0;
       let neighbourAlarm = 0;
 
-      const bc = clamp(Math.floor(f.x / size) + 2, 0, cols - 1);
-      const br = clamp(Math.floor(f.y / size) + 2, 0, rows - 1);
-      for (let r = Math.max(0, br - 1); r <= Math.min(rows - 1, br + 1); r++) {
-        for (let c = Math.max(0, bc - 1); c <= Math.min(cols - 1, bc + 1); c++) {
-          let j = head[r * cols + c];
+      const bc = clamp(Math.floor(f.x * invSize) + 2, 0, cols - 1);
+      const br = clamp(Math.floor(f.y * invSize) + 2, 0, rows - 1);
+      const rMin = br > 0 ? br - 1 : 0;
+      const rMax = br < rows - 1 ? br + 1 : rows - 1;
+      const cMin = bc > 0 ? bc - 1 : 0;
+      const cMax = bc < cols - 1 ? bc + 1 : cols - 1;
+      for (let r = rMin; r <= rMax; r++) {
+        const rowOff = r * cols;
+        for (let c = cMin; c <= cMax; c++) {
+          let j = head[rowOff + c];
           while (j !== -1) {
             if (j !== i) {
               const o = fish[j];
@@ -318,12 +363,12 @@ export class World {
               const dy = o.y - f.y;
               const d2 = dx * dx + dy * dy;
               if (d2 < R2 && d2 > 1e-6) {
-                const d = Math.sqrt(d2);
-                // Blind zone directly behind the fish.
-                if ((dx * hx + dy * hy) / d > BLIND_COS) {
+                // Blind zone directly behind the fish (BLIND_COS < 0): skip sqrt when behind.
+                const dot = dx * hx + dy * hy;
+                if (dot >= 0 || dot * dot < blindCos2 * d2) {
                   // Elliptical personal space: wide along x, tight along y.
-                  const qx = dx / sepX;
-                  const qy = dy / sepY;
+                  const qx = dx * invSepX;
+                  const qy = dy * invSepY;
                   const q2 = qx * qx + qy * qy;
                   if (q2 < 1) {
                     const q = Math.sqrt(q2) || 1e-3;
@@ -337,8 +382,9 @@ export class World {
                     cx += dx;
                     cy += dy;
                     n++;
-                  } else if (d < foreignSep) {
+                  } else if (d2 < foreignSep * foreignSep) {
                     // Different species keep their own schools.
+                    const d = Math.sqrt(d2);
                     const k = ((1 - d / foreignSep) / d) * 0.6;
                     sx -= dx * k;
                     sy -= dy * k;
@@ -355,61 +401,71 @@ export class World {
       ax += sx * FISH_SEPARATION_K;
       ay += sy * FISH_SEPARATION_K;
       if (n > 0) {
+        const invN = 1 / n;
         const alignK = FISH_ALIGN_K * sp.align;
         const cohesionK = FISH_COHESION_K * sp.cohesion * (1 - 0.8 * f.alarm);
-        ax += (avx / n - f.vx) * alignK + (cx / n) * cohesionK;
-        ay += (avy / n - f.vy) * alignK + (cy / n) * cohesionK;
+        ax += (avx * invN - f.vx) * alignK + cx * invN * cohesionK;
+        ay += (avy * invN - f.vy) * alignK + cy * invN * cohesionK;
         if (sp.mill > 0) {
           // Circle the local centre: the school spins into a bait ball.
-          const cl = Math.hypot(cx, cy) || 1;
-          ax += (-cy / cl) * f.millDir * sp.mill * (1 - f.alarm);
-          ay += (cx / cl) * f.millDir * sp.mill * (1 - f.alarm);
+          const cl = Math.sqrt(cx * cx + cy * cy) || 1;
+          const mk = (f.millDir * sp.mill * (1 - f.alarm)) / cl;
+          ax += -cy * mk;
+          ay += cx * mk;
         }
       }
 
       // Predators. Distance is measured to the nearest point along the front
       // half of the shark, so fish also give the flanks a wide berth.
       let fear = 0;
-      for (const sh of sharks) {
-        const fearR = sh.length * 0.6 + 60;
-        let best = Infinity;
+      for (let s = 0; s < sharkCount; s++) {
+        if (f.x < shMinX[s] || f.x > shMaxX[s] || f.y < shMinY[s] || f.y > shMaxY[s]) continue;
+        const sh = sharks[s];
+        const nodes = sh.nodes;
+        let best = shFearR2[s];
         let bx = 0;
         let by = 0;
         for (let k = 0; k <= 12; k += 3) {
-          const nx = sh.nodes[k * 2];
-          const ny = sh.nodes[k * 2 + 1];
-          const d2 = (f.x - nx) ** 2 + (f.y - ny) ** 2;
+          const nx = nodes[k * 2];
+          const ny = nodes[k * 2 + 1];
+          const dx = f.x - nx;
+          const dy = f.y - ny;
+          const d2 = dx * dx + dy * dy;
           if (d2 < best) {
             best = d2;
             bx = nx;
             by = ny;
           }
         }
+        if (best >= shFearR2[s] || best < 1e-6) continue;
         const d = Math.sqrt(best);
-        if (d >= fearR || d < 1e-3) continue;
-        let w = 1 - d / fearR;
-        w *= w;
+        const wSqrt = 1 - d / shFearR[s];
+        const w = wSqrt * wSqrt;
         const awayX = (f.x - bx) / d;
         const awayY = (f.y - by) / d;
         // Fountain effect: break to whichever side of the shark's path you're on.
-        const shx = Math.cos(sh.heading);
-        const shy = Math.sin(sh.heading);
-        const side = shx * (f.y - sh.nodes[1]) - shy * (f.x - sh.nodes[0]) >= 0 ? 1 : -1;
-        ax += (awayX * 0.7 - shy * side * 0.9) * FISH_FLEE_K * w;
-        ay += (awayY * 0.7 + shx * side * 0.9) * FISH_FLEE_K * w;
-        fear = Math.max(fear, Math.sqrt(w));
+        const shx = shCos[s];
+        const shy = shSin[s];
+        const side = shx * (f.y - nodes[1]) - shy * (f.x - nodes[0]) >= 0 ? 1 : -1;
+        const fK = FISH_FLEE_K * w;
+        ax += (awayX * 0.7 - shy * side * 0.9) * fK;
+        ay += (awayY * 0.7 + shx * side * 0.9) * fK;
+        if (wSqrt > fear) fear = wSqrt;
       }
 
-      if (pointer.active) {
-        const pr = 130;
-        const dx = f.x - pointer.x;
-        const dy = f.y - pointer.y;
-        const d = Math.hypot(dx, dy);
-        if (d < pr && d > 1e-3) {
-          const w = (1 - d / pr) ** 2;
-          ax += (dx / d) * FISH_FLEE_K * w;
-          ay += (dy / d) * FISH_FLEE_K * w;
-          fear = Math.max(fear, Math.sqrt(w) * 0.8);
+      if (pointerActive) {
+        const dx = f.x - px;
+        const dy = f.y - py;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < pr2 && d2 > 1e-6) {
+          const d = Math.sqrt(d2);
+          const wSqrt = 1 - d / pr;
+          const w = wSqrt * wSqrt;
+          const fK = (FISH_FLEE_K * w) / d;
+          ax += dx * fK;
+          ay += dy * fK;
+          const pf = wSqrt * 0.8;
+          if (pf > fear) fear = pf;
         }
       }
 
@@ -443,16 +499,20 @@ export class World {
       f.vx += ax * dt;
       f.vy += ay * dt;
       const maxSpeed = sp.maxSpeed * (1 + 1.8 * f.alarm);
-      const s = Math.hypot(f.vx, f.vy);
+      let s = Math.sqrt(f.vx * f.vx + f.vy * f.vy);
       if (s > maxSpeed) {
-        f.vx *= maxSpeed / s;
-        f.vy *= maxSpeed / s;
+        const scale = maxSpeed / s;
+        f.vx *= scale;
+        f.vy *= scale;
+        s = maxSpeed;
       } else if (s < sp.minSpeed && s > 1e-3) {
-        f.vx *= sp.minSpeed / s;
-        f.vy *= sp.minSpeed / s;
+        const scale = sp.minSpeed / s;
+        f.vx *= scale;
+        f.vy *= scale;
+        s = sp.minSpeed;
       }
       f.turn += (angleDiff(before, Math.atan2(f.vy, f.vx)) / dt - f.turn) * Math.min(1, dt * 8);
-      f.phase += dt * (7 + Math.hypot(f.vx, f.vy) * 0.12);
+      f.phase += dt * (7 + s * 0.12);
       f.x = clamp(f.x + f.vx * dt, -60, W + 60);
       f.y = clamp(f.y + f.vy * dt, -60, H + 60);
     }

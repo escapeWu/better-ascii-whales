@@ -1,10 +1,33 @@
+const LUT_STEPS = 512;
+
+function buildHalfWidthLut(fn: (s: number) => number) {
+  const lut = new Float32Array(LUT_STEPS + 1);
+  for (let i = 0; i <= LUT_STEPS; i++) lut[i] = fn(i / LUT_STEPS);
+  return (s: number) => {
+    if (s <= 0) return 0;
+    if (s >= 1) return lut[LUT_STEPS];
+    const f = s * LUT_STEPS;
+    const i = f | 0;
+    return lut[i] + (lut[i + 1] - lut[i]) * (f - i);
+  };
+}
+
+const humpbackHalfWidth = buildHalfWidthLut((s: number) => {
+  if (s < 0.12) return 0.115 * Math.pow(Math.sin(s / 0.12 * Math.PI / 2), 0.45);
+  if (s < 0.35) return 0.115 + 0.02 * Math.sin((s - 0.12) / 0.23 * Math.PI);
+  if (s < 0.87) return 0.018 + 0.097 * Math.pow(1 - (s - 0.35) / 0.52, 1.1);
+  return 0.018 * (1 - (s - 0.87) / 0.13);
+});
+
+const orcaHalfWidth = buildHalfWidthLut((s: number) => {
+  if (s < .14) return .15 * Math.pow(Math.sin(s / .14 * Math.PI / 2), .35);
+  if (s < .38) return .15 + .012 * Math.sin((s - .14) / .24 * Math.PI);
+  if (s < .88) return .018 + .132 * Math.pow(1 - (s - .38) / .5, 1.3);
+  return .018 * (1 - (s - .88) / .12);
+});
+
 export const humpback = {
-  halfWidth: (s: number) => {
-    if (s < 0.12) return 0.115 * Math.pow(Math.sin(s / 0.12 * Math.PI / 2), 0.45);
-    if (s < 0.35) return 0.115 + 0.02 * Math.sin((s - 0.12) / 0.23 * Math.PI);
-    if (s < 0.87) return 0.018 + 0.097 * Math.pow(1 - (s - 0.35) / 0.52, 1.1);
-    return 0.018 * (1 - (s - 0.87) / 0.13);
-  },
+  halfWidth: humpbackHalfWidth,
   pectoral: [0.25, 0.36, 0.41, 0.32] as [number, number, number, number], falcate: false,
   pelvic: [0, 0, 0, 0] as [number, number, number, number], caudal: 0.22,
   dorsal: [0.60, 0.65] as [number, number], secondDorsal: [0, 0] as [number, number],
@@ -13,12 +36,7 @@ export const humpback = {
 
 export const orca = {
   ...humpback,
-  halfWidth: (s: number) => {
-    if (s < .14) return .15 * Math.pow(Math.sin(s / .14 * Math.PI / 2), .35);
-    if (s < .38) return .15 + .012 * Math.sin((s - .14) / .24 * Math.PI);
-    if (s < .88) return .018 + .132 * Math.pow(1 - (s - .38) / .5, 1.3);
-    return .018 * (1 - (s - .88) / .12);
-  },
+  halfWidth: orcaHalfWidth,
   pectoral: [.25, .47, .43, .23] as [number, number, number, number],
   dorsal: [.43, .55] as [number, number],
 };
@@ -30,12 +48,14 @@ export function orcaPatch(s: number, across: number) {
 }
 
 export function orcaFlipper(s: number, distance: number, reach: number) {
+  if (s < .22 || s > .50) return false;
   const t = distance / reach;
   return t >= 0 && t <= 1 && ((s - (.31 + .10 * t)) / .085) ** 2 + ((t - .48) / .52) ** 2 <= 1;
 }
 
 // Curved, narrow flippers extend sideways, with a rounded taper at the tip.
 export function humpbackFlipper(s: number, distance: number, reach: number) {
+  if (s < .22 || s > .45) return false;
   const t = distance / reach;
   if (t < 0 || t > 1) return false;
   const center = .29 + .12 * t - .04 * Math.sin(Math.PI * t);
@@ -47,9 +67,42 @@ export function humpbackFlipper(s: number, distance: number, reach: number) {
 
 // Each curved lobe sweeps behind the tail stock; the inner trailing edge leaves a notch.
 export function whaleFlukes(s: number, across: number) {
+  if (s < .86 || s > 1.01) return false;
   const t = across / .22;
   if (t < 0 || t > 1) return false;
   const front = .86 + .12 * t ** 1.7;
   const back = .945 + .035 * t + .028 * Math.sin(Math.PI * t);
   return s >= front && s <= back;
+}
+
+/**
+ * Conservative miss check: returns false only when NO subsample within
+ * `subRadius` of the cell center can possibly hit the whale's body, flippers,
+ * or tail flukes.
+ */
+export function whaleSubsampleMayHit(
+  isOrca: boolean,
+  s: number,
+  dist: number,
+  w: number,
+  L: number,
+  finReach: number,
+  subRadius: number,
+  ds: number,
+) {
+  // Near the body outline (including blunt snout curve where dw/ds is steep).
+  if (dist <= (s < 0.14 ? (isOrca ? 0.165 : 0.14) * L : w + 0.35 * subRadius) + subRadius) return true;
+  // Near pectoral flippers.
+  if (dist <= finReach + subRadius) {
+    if (isOrca) {
+      if (s >= 0.21 - ds && s <= 0.51 + ds) return true;
+    } else if (s >= 0.21 - ds && s <= 0.46 + ds) {
+      const t = dist / (finReach || 1);
+      const tClamped = t < 0 ? 0 : t > 1 ? 1 : t;
+      if (Math.abs(s - (0.29 + 0.12 * tClamped)) <= 0.095 + 1.5 * ds) return true;
+    }
+  }
+  // Near tail flukes.
+  if (s >= 0.85 - ds && dist <= 0.225 * L + subRadius) return true;
+  return false;
 }

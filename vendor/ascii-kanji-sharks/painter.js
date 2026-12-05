@@ -10,7 +10,7 @@
 import { cellSize } from "../ascii-sharks/cells.ts";
 import { EAT, GlyphAtlas, InkRamp, PART, SFX, SPARK, STROKE, WAKE } from "./glyphs.js";
 import { SHARK_NODES as SPINE } from "../ascii-sharks/world.ts";
-import { humpback, orca, orcaPatch, orcaFlipper, humpbackFlipper, whaleFlukes } from "../ascii-sharks/whales.ts";
+import { humpback, orca, orcaPatch, orcaFlipper, humpbackFlipper, whaleFlukes, whaleSubsampleMayHit } from "../ascii-sharks/whales.ts";
 const FISH_GLYPHS = ["鰯", "鰊", "鯵", "鯖", "鰯"];
 import { clamp, hash } from "./util.js";
 
@@ -69,6 +69,8 @@ export class Painter {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d", { alpha: true });
     this.bg = document.createElement("canvas");
+    this.useCssGrid = typeof canvas.style === "object" && canvas.style !== null;
+    this.gridOpacity = 0.05;
     this.setFontFamily(getComputedStyle(canvas).fontFamily);
     this.theme = THEMES.paper;
     this.cols = 0;
@@ -76,20 +78,51 @@ export class Painter {
     this.frame = 0;
     this.touched = [];
     this.fx = [];
+    this.hasEnergy = false;
+    this.wakeCells = [];
+    this.wakeCacheFrame = -1;
     this.spine = new Float32Array(SPINE * 2);
     this.arc = new Float32Array(SPINE);
     this.arcTotal = 1;
+    this.segAx = new Float32Array(SPINE - 1);
+    this.segAy = new Float32Array(SPINE - 1);
+    this.segSx = new Float32Array(SPINE - 1);
+    this.segSy = new Float32Array(SPINE - 1);
+    this.segInvLen2 = new Float32Array(SPINE - 1);
+    this.segLen = new Float32Array(SPINE - 1);
+    this.segInvLen = new Float32Array(SPINE - 1);
+    this.segMinX = new Float32Array(SPINE - 1);
+    this.segMaxX = new Float32Array(SPINE - 1);
+    this.segMinY = new Float32Array(SPINE - 1);
+    this.segMaxY = new Float32Array(SPINE - 1);
+    this.rowMinC = new Int32Array(0);
+    this.rowMaxC = new Int32Array(0);
+    this.hitBestK = 0;
     this.finLeft = 0;
     this.finRight = 0;
     // Scratch results of classify(), so the hot loop allocates nothing.
     this.hitS = 0;
     this.hitD = 0;
+    this.hitW = 0;
     this.hitSide = 1;
     this.hitTx = 1;
     this.hitTy = 0;
   }
 
+  dispose() {
+    this.atlas?.dispose();
+    this.bg.width = 0;
+    this.bg.height = 0;
+    if (this.useCssGrid) {
+      this.canvas.style.backgroundImage = "";
+      this.canvas.style.backgroundSize = "";
+    }
+    this.canvas.width = 0;
+    this.canvas.height = 0;
+  }
+
   setFontFamily(family) {
+    this.atlas?.dispose();
     this.atlas = new GlyphAtlas(family);
     this.ramp = new InkRamp(family);
     if (this.dpr) this.atlas.setCell(Math.round(this.cell * this.dpr));
@@ -100,6 +133,7 @@ export class Painter {
 
   setTheme(dark, gridOpacity = .05, wake = 1, color = '#4d6bfe', eyeColor = 'primary') {
     this.wake = wake;
+    this.gridOpacity = gridOpacity;
     const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
     this.theme = { ...THEMES[dark ? 'night' : 'paper'],
       grid: `rgba(128,128,128,${gridOpacity})`,
@@ -123,8 +157,13 @@ export class Painter {
     this.rows = Math.ceil(height / cell);
     this.canvas.width = Math.round(width * dpr);
     this.canvas.height = Math.round(height * dpr);
-    this.bg.width = this.canvas.width;
-    this.bg.height = this.canvas.height;
+    if (!this.useCssGrid && this.gridOpacity > 0) {
+      this.bg.width = this.canvas.width;
+      this.bg.height = this.canvas.height;
+    } else {
+      this.bg.width = 0;
+      this.bg.height = 0;
+    }
     this.atlas.setCell(Math.round(cell * dpr));
 
     const n = this.cols * this.rows;
@@ -137,14 +176,39 @@ export class Painter {
     this.alpha = new Float32Array(n);
     this.energy = new Float32Array(n);
     this.energyNext = new Float32Array(n);
+    this.hasEnergy = false;
+    this.wakeCells.length = 0;
+    this.wakeCacheFrame = -1;
     this.touched.length = 0;
     this.fx.length = 0;
+    this.rowMinC = new Int32Array(this.rows);
+    this.rowMaxC = new Int32Array(this.rows);
     this.paintBackground();
   }
 
   paintBackground() {
+    if (this.useCssGrid) {
+      this.bg.width = 0;
+      this.bg.height = 0;
+      if (!this.cols || this.gridOpacity === 0) {
+        this.canvas.style.backgroundImage = "";
+        this.canvas.style.backgroundSize = "";
+      } else {
+        const px = 1 / (this.dpr || 1);
+        this.canvas.style.backgroundImage = `linear-gradient(to right, ${this.theme.grid} ${px}px, transparent ${px}px), linear-gradient(to bottom, ${this.theme.grid} ${px}px, transparent ${px}px)`;
+        this.canvas.style.backgroundSize = `${this.cell}px ${this.cell}px`;
+      }
+      return;
+    }
+    if (!this.cols || this.gridOpacity === 0) {
+      this.bg.width = 0;
+      this.bg.height = 0;
+      return;
+    }
+    this.bg.width = this.canvas.width;
+    this.bg.height = this.canvas.height;
     const g = this.bg.getContext("2d");
-    if (!g || !this.cols) return;
+    if (!g) return;
     const { theme, cell, dpr } = this;
     const W = this.bg.width;
     const H = this.bg.height;
@@ -165,7 +229,6 @@ export class Painter {
       g.lineTo(W, y);
     }
     g.stroke();
-
   }
 
   render(ocean, dt) {
@@ -173,10 +236,10 @@ export class Painter {
     this.frame++;
     this.touched.length = 0;
     this.consumeEvents(ocean);
-    this.depositWake(ocean, dt);
+    if (this.wake > 0) this.depositWake(ocean, dt);
     for (const sh of ocean.sharks) this.rasterShark(sh, ocean.time);
     this.placeFish(ocean);
-    this.placeWake();
+    if (this.wake > 0) this.placeWake();
     this.draw(ocean.time, dt);
   }
 
@@ -207,33 +270,105 @@ export class Painter {
 
   // ── sharks ──────────────────────────────────────────────────────────
 
-  /** Which part of the current shark (if any) the point lands on. */
-  classify(px, py, L) {
-    const { spine, arc } = this;
-    let best = Infinity;
-    let bestS = 0;
+  prepareSpineSegments() {
+    const { spine, segAx, segAy, segSx, segSy, segInvLen2, segLen, segInvLen, segMinX, segMaxX, segMinY, segMaxY } = this;
     for (let k = 0; k < SPINE - 1; k++) {
       const ax = spine[k * 2];
       const ay = spine[k * 2 + 1];
-      const sx = spine[k * 2 + 2] - ax;
-      const sy = spine[k * 2 + 3] - ay;
+      const bx = spine[k * 2 + 2];
+      const by = spine[k * 2 + 3];
+      const sx = bx - ax;
+      const sy = by - ay;
       const len2 = sx * sx + sy * sy || 1;
-      const t = clamp(((px - ax) * sx + (py - ay) * sy) / len2, 0, 1);
-      const d2 = (px - ax - sx * t) ** 2 + (py - ay - sy * t) ** 2;
+      const len = Math.sqrt(len2);
+      segAx[k] = ax;
+      segAy[k] = ay;
+      segSx[k] = sx;
+      segSy[k] = sy;
+      segInvLen2[k] = 1 / len2;
+      segLen[k] = len;
+      segInvLen[k] = 1 / len;
+      segMinX[k] = ax < bx ? ax : bx;
+      segMaxX[k] = ax > bx ? ax : bx;
+      segMinY[k] = ay < by ? ay : by;
+      segMaxY[k] = ay > by ? ay : by;
+    }
+  }
+
+  /** Which part of the current shark (if any) the point lands on. */
+  classify(px, py, L) {
+    this.prepareSpineSegments();
+    return this.classifyFast(px, py, L, 0, SPINE - 2, -1, Infinity);
+  }
+
+  classifyFast(px, py, L, kStart, kEnd, hintK, rejectDist2) {
+    const { segAx, segAy, segSx, segSy, segInvLen2, segLen, segInvLen, segMinX, segMaxX, segMinY, segMaxY, arc } = this;
+    let best = Infinity;
+    let bestK = kStart;
+    let bestT = 0;
+
+    if (hintK >= kStart && hintK <= kEnd) {
+      const dxp = px - segAx[hintK];
+      const dyp = py - segAy[hintK];
+      const sx = segSx[hintK];
+      const sy = segSy[hintK];
+      let t = (dxp * sx + dyp * sy) * segInvLen2[hintK];
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const rx = dxp - sx * t;
+      const ry = dyp - sy * t;
+      best = rx * rx + ry * ry;
+      bestK = hintK;
+      bestT = t;
+    }
+
+    for (let k = kStart; k <= kEnd; k++) {
+      if (k === hintK) continue;
+      let ex = 0;
+      if (px < segMinX[k]) ex = segMinX[k] - px;
+      else if (px > segMaxX[k]) ex = px - segMaxX[k];
+      const ex2 = ex * ex;
+      if (ex2 >= best) continue;
+      let ey = 0;
+      if (py < segMinY[k]) ey = segMinY[k] - py;
+      else if (py > segMaxY[k]) ey = py - segMaxY[k];
+      if (ex2 + ey * ey >= best) continue;
+
+      const dxp = px - segAx[k];
+      const dyp = py - segAy[k];
+      const sx = segSx[k];
+      const sy = segSy[k];
+      let t = (dxp * sx + dyp * sy) * segInvLen2[k];
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const rx = dxp - sx * t;
+      const ry = dyp - sy * t;
+      const d2 = rx * rx + ry * ry;
       if (d2 < best) {
         best = d2;
-        const len = Math.sqrt(len2);
-        bestS = (arc[k] + t * len) / this.arcTotal;
-        this.hitSide = sx * (py - ay) - sy * (px - ax) >= 0 ? 1 : -1;
-        this.hitTx = sx / len;
-        this.hitTy = sy / len;
+        bestK = k;
+        bestT = t;
       }
     }
+
+    this.hitBestK = bestK;
+    if (best > rejectDist2) {
+      this.hitD = Infinity;
+      return NONE;
+    }
+
     const d = Math.sqrt(best);
-    const s = bestS;
+    const sx = segSx[bestK];
+    const sy = segSy[bestK];
+    const invLen = segInvLen[bestK];
+    const s = (arc[bestK] + bestT * segLen[bestK]) / this.arcTotal;
+    this.hitSide = sx * (py - segAy[bestK]) - sy * (px - segAx[bestK]) >= 0 ? 1 : -1;
+    this.hitTx = sx * invLen;
+    this.hitTy = sy * invLen;
     const w = this.shape.halfWidth(s) * L;
     this.hitS = s;
     this.hitD = d;
+    this.hitW = w;
 
     if (d <= w && s <= .945) {
       const across = d / (w || 1);
@@ -259,7 +394,7 @@ export class Painter {
       const b = Math.min(SPINE - 1, k + 1);
       let tx = n[a * 2] - n[b * 2];
       let ty = n[a * 2 + 1] - n[b * 2 + 1];
-      const tl = Math.hypot(tx, ty) || 1;
+      const tl = Math.sqrt(tx * tx + ty * ty) || 1;
       tx /= tl;
       ty /= tl;
       const off = L * 0.05 * (0.1 + 0.9 * Math.pow(s, 1.8)) * beat * this.bodySwing * Math.sin(sh.phase - s * 5.2);
@@ -268,9 +403,12 @@ export class Painter {
     }
     arc[0] = 0;
     for (let k = 1; k < SPINE; k++) {
-      arc[k] = arc[k - 1] + Math.hypot(spine[k * 2] - spine[k * 2 - 2], spine[k * 2 + 1] - spine[k * 2 - 1]);
+      const dx = spine[k * 2] - spine[k * 2 - 2];
+      const dy = spine[k * 2 + 1] - spine[k * 2 - 1];
+      arc[k] = arc[k - 1] + Math.sqrt(dx * dx + dy * dy);
     }
     this.arcTotal = arc[SPINE - 1] || 1;
+    this.prepareSpineSegments();
     // Bank into turns: the inside fin tucks in, the outside one spreads.
     const bank = clamp(sh.turn * 0.45, -0.35, 0.35);
     const flex = 1 + 0.06 * Math.sin(sh.phase * 0.5);
@@ -301,46 +439,96 @@ export class Painter {
   }
 
   rasterShark(sh, time) {
-    const { cell, cols, rows, spine, theme, ramp } = this;
+    const { cell, cols, rows, theme, ramp, arc, rowMinC, rowMaxC, segMinX, segMaxX, segMinY, segMaxY } = this;
     const L = sh.length;
     this.buildSpine(sh);
 
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (let k = 0; k < SPINE; k++) {
-      minX = Math.min(minX, spine[k * 2]);
-      maxX = Math.max(maxX, spine[k * 2]);
-      minY = Math.min(minY, spine[k * 2 + 1]);
-      maxY = Math.max(maxY, spine[k * 2 + 1]);
-    }
     const reach = Math.max(L * 0.3, this.finLeft, this.finRight);
-    const c0 = Math.max(0, Math.floor((minX - reach) / cell));
-    const c1 = Math.min(cols - 1, Math.floor((maxX + reach) / cell));
-    const r0 = Math.max(0, Math.floor((minY - reach) / cell));
-    const r1 = Math.min(rows - 1, Math.floor((maxY + reach) / cell));
-    const skip = reach + cell;
-    const dim = 0.6 + 0.4 * sh.depth;
+    const subRadius = Math.SQRT2 * 0.28 * cell;
+    const maxBodyW = (this.shape === orca ? 0.165 : 0.14) * L;
+    const finReach = Math.max(this.finLeft, this.finRight);
+    const flukeReach = 0.24 * L;
+    const padCell = cell + subRadius;
 
-    for (let r = r0; r <= r1; r++) {
+    rowMinC.fill(cols);
+    rowMaxC.fill(-1);
+    let rMin = rows;
+    let rMax = -1;
+    for (let k = 0; k < SPINE - 1; k++) {
+      const s0 = arc[k] / this.arcTotal;
+      const s1 = arc[k + 1] / this.arcTotal;
+      let rad = maxBodyW;
+      if (s1 >= 0.18 && s0 <= 0.52) rad = Math.max(rad, finReach);
+      if (s1 >= 0.80) rad = Math.max(rad, flukeReach);
+      rad += padCell;
+      const sr0 = Math.max(0, Math.floor((segMinY[k] - rad) / cell));
+      const sr1 = Math.min(rows - 1, Math.floor((segMaxY[k] + rad) / cell));
+      const sc0 = Math.max(0, Math.floor((segMinX[k] - rad) / cell));
+      const sc1 = Math.min(cols - 1, Math.floor((segMaxX[k] + rad) / cell));
+      if (sr0 > sr1 || sc0 > sc1) continue;
+      if (sr0 < rMin) rMin = sr0;
+      if (sr1 > rMax) rMax = sr1;
+      for (let r = sr0; r <= sr1; r++) {
+        if (sc0 < rowMinC[r]) rowMinC[r] = sc0;
+        if (sc1 > rowMaxC[r]) rowMaxC[r] = sc1;
+      }
+    }
+    if (rMin > rMax) { this.placeEyes(sh); return; }
+
+    const skip = reach + subRadius;
+    const skip2 = skip * skip;
+    const ds = subRadius / (L || 1);
+    const dim = 0.6 + 0.4 * sh.depth;
+    const subOff = 0.28 * cell;
+    const invCell = 1 / cell;
+    const glintTick = Math.floor(time * 2.5);
+    const lastSeg = SPINE - 2;
+
+    for (let r = rMin; r <= rMax; r++) {
+      const c0 = rowMinC[r];
+      const c1 = rowMaxC[r];
+      if (c0 > c1) continue;
+      const y = (r + 0.5) * cell;
+      const rowOff = r * cols;
+      let hintK = -1;
       for (let c = c0; c <= c1; c++) {
         const x = (c + 0.5) * cell;
-        const y = (r + 0.5) * cell;
-        const part = this.classify(x, y, L);
-        if (part === NONE && this.hitD > skip) continue;
-        const s = this.hitS;
+        const part = this.classifyFast(x, y, L, 0, lastSeg, hintK, skip2);
+        const bestK = this.hitBestK;
+        hintK = bestK;
         const d = this.hitD;
+        if (part === NONE) {
+          if (d > skip) continue;
+          if (!whaleSubsampleMayHit(this.shape === orca, this.hitS, d, this.hitW, L, finReach, subRadius, ds)) {
+            continue;
+          }
+        }
+        const s = this.hitS;
+        const w = this.hitW;
         const side = this.hitSide;
         const tx = this.hitTx;
         const ty = this.hitTy;
 
         let hits = part === NONE ? 0 : 1;
-        for (let k = 0; k < SUBSAMPLES.length; k += 2) {
-          if (this.classify(x + SUBSAMPLES[k] * cell, y + SUBSAMPLES[k + 1] * cell, L) !== NONE) hits++;
+        if (part !== NONE && (part === BODY || part === DORSAL) && s > 0.06 && s < 0.88 && d + 1.35 * subRadius <= w) {
+          hits = 5;
+        } else {
+          const kLo = bestK > 2 ? bestK - 2 : 0;
+          const kHi = bestK + 2 < lastSeg ? bestK + 2 : lastSeg;
+          if (this.classifyFast(x - subOff, y - subOff, L, kLo, kHi, bestK, skip2) !== NONE) hits++;
+          if (this.classifyFast(x + subOff, y - subOff, L, kLo, kHi, bestK, skip2) !== NONE) hits++;
+          if (!(part !== NONE && hits >= 3)) {
+            if (this.classifyFast(x - subOff, y + subOff, L, kLo, kHi, bestK, skip2) !== NONE) hits++;
+            if (!(part !== NONE && hits >= 3)) {
+              if (this.classifyFast(x + subOff, y + subOff, L, kLo, kHi, bestK, skip2) !== NONE) hits++;
+            }
+          }
         }
         if (hits === 0) continue;
-        const coverage = hits / 5;
-        const i = r * cols + c;
+        const coverage = hits * 0.2;
+        const i = rowOff + c;
         // Anchored to the body, so a glyph rides along with its patch of skin.
-        const key = Math.floor(hash(Math.round((s * L) / cell), Math.round((side * d) / cell), sh.id) * 1e9);
+        const key = Math.floor(hash(Math.round(s * L * invCell), Math.round(side * d * invCell), sh.id) * 1e9);
 
         if (part === NONE || coverage < 0.6) {
           this.put(i, LAYER_SHARK, sh.depth, this.stroke(tx, ty), at(theme.skin, (0.2 + 0.3 * coverage) * dim));
@@ -351,7 +539,7 @@ export class Painter {
         let tone;
         let color = null;
         if (part === BODY) {
-          const across = d / (this.shape.halfWidth(s) * L || 1);
+          const across = d / (w || 1);
           const facing = (-ty * side * LIGHT_X + tx * side * LIGHT_Y) * across;
           // Heavy kanji down the spine, light strokes toward the flanks: the
           // drop-off is what rounds the body.
@@ -359,7 +547,7 @@ export class Painter {
           glyph = ramp.pick(tone);
           if (tone > 0.55 && key % 23 === 0) glyph = PART.name;
           // Scales catch the light now and then, each on its own clock.
-          if (tone > 0.45 && hash(key, Math.floor(time * 2.5), 3) < 0.025) color = theme.glint;
+          if (tone > 0.45 && hash(key, glintTick, 3) < 0.025) color = theme.glint;
 
         } else if (part === DORSAL) {
           glyph = PART.fin;
@@ -374,7 +562,7 @@ export class Painter {
           tone = 0.55;
         }
         color ??= at(theme.skin, tone * dim);
-        const patch = this.shape === orca && part === BODY && orcaPatch(s, d / (this.shape.halfWidth(s) * L || 1));
+        const patch = this.shape === orca && part === BODY && orcaPatch(s, d / (w || 1));
         this.put(i, LAYER_SHARK, sh.depth, glyph, patch ? '#181818' : color, patch ? '#f5f5f0' : at(theme.fill, tone * dim));
       }
     }
@@ -408,35 +596,63 @@ export class Painter {
   depositWake(ocean, dt) {
     const { energy } = this;
     const u = this.cell;
+    let deposited = false;
     for (const f of ocean.fish) {
       if (!f.alive) continue;
       const i = this.cellAt(f.x, f.y);
-      if (i >= 0) energy[i] = Math.min(1.5, energy[i] + 0.008 + f.alarm * 0.025);
+      if (i >= 0) {
+        energy[i] = Math.min(1.5, energy[i] + 0.008 + f.alarm * 0.025);
+        deposited = true;
+      }
     }
     for (const sh of ocean.sharks) {
       for (let k = SPINE - 5; k < SPINE; k++) {
         const i = this.cellAt(sh.nodes[k * 2], sh.nodes[k * 2 + 1]);
-        if (i >= 0) energy[i] = Math.min(1.5, energy[i] + 0.05 + (sh.speed / u) * 0.004);
+        if (i >= 0) {
+          energy[i] = Math.min(1.5, energy[i] + 0.05 + (sh.speed / u) * 0.004);
+          deposited = true;
+        }
       }
     }
-    if (ocean.pointer.active) this.splashEnergy(ocean.pointer.x, ocean.pointer.y, 1, 0.06);
+    if (ocean.pointer.active) {
+      this.splashEnergy(ocean.pointer.x, ocean.pointer.y, 1, 0.06);
+      deposited = true;
+    }
+    if (deposited) this.hasEnergy = true;
+
+    this.wakeCells.length = 0;
+    this.wakeCacheFrame = this.frame;
+    if (!this.hasEnergy) return;
 
     // Blur and fade, so wakes spread like ripples and die away.
-    const { cols, rows, energyNext: next } = this;
-    const fade = Math.exp(-dt * 1.4);
+    const { cols, rows, energyNext: next, wake } = this;
+    const factor = 0.125 * Math.exp(-dt * 1.4);
+    const wakeThreshold = 0.3 / (wake || 1);
+    let anyEnergy = false;
     for (let r = 0; r < rows; r++) {
+      const rowOff = r * cols;
+      const upOff = r > 0 ? rowOff - cols : rowOff;
+      const dnOff = r < rows - 1 ? rowOff + cols : rowOff;
       for (let c = 0; c < cols; c++) {
-        const i = r * cols + c;
+        const i = rowOff + c;
         const e = energy[i];
         const l = c > 0 ? energy[i - 1] : e;
         const rt = c < cols - 1 ? energy[i + 1] : e;
-        const up = r > 0 ? energy[i - cols] : e;
-        const dn = r < rows - 1 ? energy[i + cols] : e;
-        next[i] = (e * 4 + l + rt + up + dn) * 0.125 * fade;
+        const up = energy[upOff + c];
+        const dn = energy[dnOff + c];
+        const v = (e * 4 + l + rt + up + dn) * factor;
+        if (v > 1e-4) {
+          next[i] = v;
+          anyEnergy = true;
+          if (v >= wakeThreshold) this.wakeCells.push(i);
+        } else {
+          next[i] = 0;
+        }
       }
     }
     this.energyNext = energy;
     this.energy = next;
+    this.hasEnergy = anyEnergy;
   }
 
   splashEnergy(x, y, radius, amount) {
@@ -449,12 +665,26 @@ export class Painter {
         if (d > radius + 0.5) continue;
         const i = r * this.cols + c;
         this.energy[i] = Math.min(1.5, this.energy[i] + amount * (1 - d / (radius + 1)));
+        this.hasEnergy = true;
       }
     }
   }
 
   placeWake() {
+    if (this.wake <= 0) return;
     const { energy, theme } = this;
+    if (this.wakeCacheFrame === this.frame) {
+      const cells = this.wakeCells;
+      for (let k = 0; k < cells.length; k++) {
+        const i = cells[k];
+        if (this.stamp[i] === this.frame) continue;
+        const e = energy[i] * this.wake;
+        if (e < 0.3) continue;
+        const glyph = e > 0.95 ? WAKE[2] : e > 0.6 ? WAKE[1] : WAKE[0];
+        this.put(i, LAYER_WAKE, 0, glyph, at(theme.wake, (e - 0.3) / 0.9));
+      }
+      return;
+    }
     for (let i = 0; i < energy.length; i++) {
       const e = energy[i] * this.wake;
       if (e < 0.3) continue;
@@ -506,17 +736,21 @@ export class Painter {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    ctx.drawImage(this.bg, 0, 0);
+    if (!this.useCssGrid && this.gridOpacity > 0 && this.bg.width > 0) {
+      ctx.drawImage(this.bg, 0, 0);
+    }
 
-    for (const i of touched) {
+    let lastFill = null;
+    for (let k = 0; k < touched.length; k++) {
+      const i = touched[k];
       const x = Math.round((i % cols) * cell * dpr);
       const y = Math.round(((i / cols) | 0) * cell * dpr);
       const fill = this.fill[i];
       if (fill) {
-        ctx.fillStyle = fill;
+        if (fill !== lastFill) { ctx.fillStyle = fill; lastFill = fill; }
         ctx.fillRect(x + 1, y + 1, px - 1, px - 1);
       }
-      ctx.drawImage(atlas.get(this.glyph[i], this.color[i]), x, y);
+      atlas.draw(ctx, this.glyph[i], this.color[i], x, y);
     }
 
     const red = this.theme.red;
@@ -530,7 +764,7 @@ export class Painter {
       const y = Math.round(f.row * cell * dpr);
       ctx.globalAlpha = 1 - (f.age / f.life) ** 2;
       ctx.clearRect(x, y, px, px);
-      ctx.drawImage(atlas.get(f.glyph, red), x, y);
+      atlas.draw(ctx, f.glyph, red, x, y);
     }
     this.fx.length = live;
     ctx.globalAlpha = 1;
